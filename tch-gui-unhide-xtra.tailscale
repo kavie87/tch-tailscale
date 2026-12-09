@@ -619,21 +619,15 @@ else
     RISK_ARG=""
 fi
 
-# The admin machine name can be dja0231-main-1 while the form still says
-# dja0231-main. DNSName is that MagicDNS name.
+# DNSName is the machine name shown in the Tailscale admin console.
 DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
 DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
-if [ -z "$DNS" ]; then
-    IP4=$("$TSBIN" ip -4 2>/dev/null | head -n1)
-    DNS=$("$TSBIN" status 2>/dev/null | awk -v ip="$IP4" 'ip != "" && index($0, ip) { print $2; exit }')
-    DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
-fi
-case $DNS in
-  "$ALIAS"-*) ALIAS="$DNS" ;;
-esac
+REQUESTED=$("$TSBIN" debug prefs 2>/dev/null | jsonfilter -e '@.Hostname')
 
+# Only push a hostname when the GUI alias is a real change. Saving SSH or
+# subnets must not rename the machine back to a stale shorter name.
 HOST_ARG=""
-if [ -n "$ALIAS" ]; then
+if [ -n "$ALIAS" ] && [ "$ALIAS" != "$DNS" ] && [ "$ALIAS" != "$REQUESTED" ]; then
     HOST_ARG="--hostname=$ALIAS"
 fi
 
@@ -660,10 +654,17 @@ else
 fi
 logger -t tailscale-flags "rc=$RC $OUT"
 
-LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
-LIVE_HOST=$(printf '%s' "$LIVE_HOST" | sed 's/\..*//; s/\.$//')
-[ -z "$LIVE_HOST" ] && LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.HostName')
-[ -n "$LIVE_HOST" ] && ALIAS="$LIVE_HOST"
+# After a rename, show the name Tailscale accepted (it may add -1).
+# Otherwise keep the admin console name so the GUI stays in sync.
+if [ -n "$HOST_ARG" ]; then
+    LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+    LIVE_HOST=$(printf '%s' "$LIVE_HOST" | sed 's/\..*//; s/\.$//')
+    case "$LIVE_HOST" in
+        "$ALIAS"|"$ALIAS"-*) ALIAS="$LIVE_HOST" ;;
+    esac
+elif [ -n "$DNS" ]; then
+    ALIAS="$DNS"
+fi
 uci -q set tailscale.flags.alias="$ALIAS"
 uci -q set tailscale.flags.subnet="$ROUTES"
 uci -q set tailscale.flags.reset="0"
