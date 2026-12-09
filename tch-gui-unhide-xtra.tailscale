@@ -209,9 +209,26 @@ local function status_machine_name()
   return ""
 end
 
-local live_host = status_machine_name()
+local function first_dns_name()
+  local cmd = io.popen("tailscale status --json 2>/dev/null")
+  if not cmd then
+    return ""
+  end
+  local blob = cmd:read("*a") or ""
+  cmd:close()
+  local selfblob = blob:match('"Self"%s*:%s*(%b{})') or ""
+  local dns = selfblob:match('"DNSName"%s*:%s*"([^"]+)"') or ""
+  return short_name(dns)
+end
+
+-- MagicDNS name (dja0231-main-1) is what the admin console shows.
+-- The status table and prefs hostname can both be the shorter requested name.
+local live_host = first_dns_name()
 if live_host == "" then
   live_host = short_name(ts_status("@.Self.DNSName"))
+end
+if live_host == "" then
+  live_host = status_machine_name()
 end
 if live_host == "" then
   live_host = ts_status("@.Self.HostName")
@@ -282,8 +299,35 @@ if TSstate == "1" then
 				<div>'); ngx.print(T"Device Alias"..": "); ngx.print('<strong>'); ngx.print(content.alias); ngx.print('</strong></div>\
 				<div>'); ngx.print(T"Subnet routes"..":"); ngx.print('</div>\
 ')
-  for cidr in tostring(content.subnet or ""):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
-    ngx.print('<div><strong>'); ngx.print(cidr); ngx.print('</strong></div>\n')
+  local subnet_text = content.subnet
+  local untainted, clean = pcall(string.untaint, subnet_text)
+  if untainted and type(clean) == "string" and clean ~= "" then
+    subnet_text = clean
+  end
+  subnet_text = tostring(subnet_text or "")
+  local printed_route = false
+  local rest = subnet_text
+  while rest ~= "" do
+    local comma = rest:find(",", 1, true)
+    local part
+    if comma then
+      part = rest:sub(1, comma - 1)
+      rest = rest:sub(comma + 1)
+    else
+      part = rest
+      rest = ""
+    end
+    local left, right = 1, #part
+    while left <= right and part:sub(left, left) == " " do left = left + 1 end
+    while right >= left and part:sub(right, right) == " " do right = right - 1 end
+    part = part:sub(left, right)
+    if part ~= "" then
+      printed_route = true
+      ngx.print('<div><strong>'); ngx.print(part); ngx.print('</strong></div>\n')
+    end
+  end
+  if not printed_route and subnet_text ~= "" then
+    ngx.print('<div><strong>'); ngx.print(subnet_text); ngx.print('</strong></div>\n')
   end
   ngx.print('\
 				<div>'); ngx.print(T"Exit Node"..": "); ngx.print('<strong>'); ngx.print(content.isexit); ngx.print('</strong></div>\
@@ -454,9 +498,23 @@ if not validation_failed then
     end
     return ""
   end
-  local live_host = status_machine_name()
+  local function first_dns_name()
+    local cmd = io.popen("tailscale status --json 2>/dev/null")
+    if not cmd then
+      return ""
+    end
+    local blob = cmd:read("*a") or ""
+    cmd:close()
+    local selfblob = blob:match('"Self"%s*:%s*(%b{})') or ""
+    local dns = selfblob:match('"DNSName"%s*:%s*"([^"]+)"') or ""
+    return short_name(dns)
+  end
+  local live_host = first_dns_name()
   if live_host == "" then
     live_host = short_name(ts_status("@.Self.DNSName"))
+  end
+  if live_host == "" then
+    live_host = status_machine_name()
   end
   if live_host == "" then
     live_host = ts_status("@.Self.HostName")
@@ -562,12 +620,12 @@ else
 fi
 
 # The admin machine name can be dja0231-main-1 while the form still says
-# dja0231-main. The status table is the name Tailscale shows.
-IP4=$("$TSBIN" ip -4 2>/dev/null | head -n1)
-DNS=$("$TSBIN" status 2>/dev/null | awk -v ip="$IP4" 'ip != "" && index($0, ip) { print $2; exit }')
+# dja0231-main. DNSName is that MagicDNS name.
+DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
 DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
 if [ -z "$DNS" ]; then
-    DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+    IP4=$("$TSBIN" ip -4 2>/dev/null | head -n1)
+    DNS=$("$TSBIN" status 2>/dev/null | awk -v ip="$IP4" 'ip != "" && index($0, ip) { print $2; exit }')
     DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
 fi
 case $DNS in
