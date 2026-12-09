@@ -19,7 +19,8 @@ if [ -f /root/tailscale/tailscale -a -z "$XTRAS_REMOVE" ]; then
   ALIAS=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.Hostname')
   SSH=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.RunSSH')
   ROUTES=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[*]')
-  SUBNET=$(printf '%s\n' "$ROUTES" | grep -v -e '0.0.0.0/0' -e '::/0' | head -n1)
+  # jsonfilter prints one route per line. Keep every subnet, not only the first.
+  SUBNET=$(printf '%s\n' "$ROUTES" | tr ',' ' ' | tr ' ' '\n' | grep -v -e '0.0.0.0/0' -e '::/0' -e '^$' | awk 'NF { if (out != "") out = out ","; out = out $0 } END { print out }')
   [ -z "$SUBNET" ] && SUBNET=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[2]')
   [ -z "$SUBNET" ] && SUBNET=$(ip route | grep br-lan | grep proto | awk '{print $1}')
   EXIT="0"
@@ -141,9 +142,9 @@ local function ts_pref(expr)
   if not cmd then
     return ""
   end
-  local val = cmd:read("*l") or ""
+  local val = cmd:read("*a") or ""
   cmd:close()
-  return val
+  return (val:gsub("%s+$", ""))
 end
 
 local live_ssh = ts_pref("@.RunSSH")
@@ -311,9 +312,9 @@ local function ts_pref(expr)
   if not cmd then
     return ""
   end
-  local val = cmd:read("*l") or ""
+  local val = cmd:read("*a") or ""
   cmd:close()
-  return val
+  return (val:gsub("%s+$", ""))
 end
 
 -- Reset is one-shot: apply with this save, then always show Off
