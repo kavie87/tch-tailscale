@@ -102,7 +102,8 @@ fi
   cat <<"CRD" > /www/cards/004_tailscale.lp
 --pretranslated: do not change this file
  ngx.print('<style>\
-.smallcard:has(#Gateway_tab) .content{padding-bottom:16px !important;}\
+.row>div.span3:has(#gateway-card-temps){height:auto !important;}\
+.smallcard:has(#gateway-card-temps) .content{height:auto !important;overflow:visible !important;padding-bottom:18px !important;}\
 #tailscaletab .subinfos{margin:2px 0 0 0;padding:0;}\
 #tailscaletab .subinfos>div{\
 	float:none !important;\
