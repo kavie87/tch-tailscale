@@ -108,10 +108,14 @@ fi
 	clear:both !important;\
 	display:block !important;\
 	width:auto !important;\
-	height:17px !important;\
+	height:auto !important;\
+	min-height:17px !important;\
 	line-height:17px !important;\
-	margin:0 !important;\
-	padding:0 0 0 20px !important;\
+	margin:0 0 2px 0 !important;\
+	padding:0 28px 0 20px !important;\
+	white-space:normal !important;\
+	word-break:break-all !important;\
+	overflow:visible !important;\
 }\
 #tailscaletab .subinfos strong{font-size:inherit;font-weight:700;}\
 </style>\
@@ -171,9 +175,44 @@ local function ts_status(expr)
   return (val:gsub("%s+$", ""))
 end
 
--- Admin console name is the MagicDNS label (dja0231-main-1), not the
--- hostname this box requested (dja0231-main).
-local live_host = ts_status("@.Self.DNSName"):gsub("%.$", ""):match("^([^%.]+)") or ""
+local function short_name(value)
+  value = tostring(value or ""):gsub("%s+", ""):gsub("%.$", "")
+  return value:match("^([^%.]+)") or ""
+end
+
+-- `tailscale status` prints the machine name the admin console shows.
+-- Prefs Hostname is only what this box requested, which can be shorter.
+local function status_machine_name()
+  local ipcmd = io.popen("tailscale ip -4 2>/dev/null")
+  local ip4 = ""
+  if ipcmd then
+    ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
+    ipcmd:close()
+  end
+  local st = io.popen("tailscale status 2>/dev/null")
+  if not st then
+    return ""
+  end
+  local all = st:read("*a") or ""
+  st:close()
+  if ip4 == "" then
+    return ""
+  end
+  for line in all:gmatch("[^\r\n]+") do
+    if line:find(ip4, 1, true) then
+      local name = line:match("^%S+%s+(%S+)")
+      if name and name ~= "" then
+        return short_name(name)
+      end
+    end
+  end
+  return ""
+end
+
+local live_host = status_machine_name()
+if live_host == "" then
+  live_host = short_name(ts_status("@.Self.DNSName"))
+end
 if live_host == "" then
   live_host = ts_status("@.Self.HostName")
 end
@@ -241,7 +280,12 @@ if TSstate == "1" then
   ngx.print('\
 			<div class="subinfos">\
 				<div>'); ngx.print(T"Device Alias"..": "); ngx.print('<strong>'); ngx.print(content.alias); ngx.print('</strong></div>\
-				<div>'); ngx.print(T"Subnet routes"..": "); ngx.print('<strong>'); ngx.print(content.subnet); ngx.print('</strong></div>\
+				<div>'); ngx.print(T"Subnet routes"..":"); ngx.print('</div>\
+')
+  for cidr in tostring(content.subnet or ""):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
+    ngx.print('<div><strong>'); ngx.print(cidr); ngx.print('</strong></div>\n')
+  end
+  ngx.print('\
 				<div>'); ngx.print(T"Exit Node"..": "); ngx.print('<strong>'); ngx.print(content.isexit); ngx.print('</strong></div>\
 				<div>'); ngx.print(T"SSH Enabled"..": "); ngx.print('<strong>'); ngx.print(content.ssh); ngx.print('</strong></div>\
 			</div>\
@@ -380,7 +424,40 @@ if not validation_failed then
   elseif live_up == "false" then
     qry_data["TSup"] = "0"
   end
-  local live_host = ts_status("@.Self.DNSName"):gsub("%.$", ""):match("^([^%.]+)") or ""
+  local function short_name(value)
+    value = tostring(value or ""):gsub("%s+", ""):gsub("%.$", "")
+    return value:match("^([^%.]+)") or ""
+  end
+  local function status_machine_name()
+    local ipcmd = io.popen("tailscale ip -4 2>/dev/null")
+    local ip4 = ""
+    if ipcmd then
+      ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
+      ipcmd:close()
+    end
+    local st = io.popen("tailscale status 2>/dev/null")
+    if not st then
+      return ""
+    end
+    local all = st:read("*a") or ""
+    st:close()
+    if ip4 == "" then
+      return ""
+    end
+    for line in all:gmatch("[^\r\n]+") do
+      if line:find(ip4, 1, true) then
+        local name = line:match("^%S+%s+(%S+)")
+        if name and name ~= "" then
+          return short_name(name)
+        end
+      end
+    end
+    return ""
+  end
+  local live_host = status_machine_name()
+  if live_host == "" then
+    live_host = short_name(ts_status("@.Self.DNSName"))
+  end
   if live_host == "" then
     live_host = ts_status("@.Self.HostName")
   end
@@ -485,9 +562,14 @@ else
 fi
 
 # The admin machine name can be dja0231-main-1 while the form still says
-# dja0231-main. Keep the MagicDNS name instead of shortening it.
-DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+# dja0231-main. The status table is the name Tailscale shows.
+IP4=$("$TSBIN" ip -4 2>/dev/null | head -n1)
+DNS=$("$TSBIN" status 2>/dev/null | awk -v ip="$IP4" 'ip != "" && index($0, ip) { print $2; exit }')
 DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
+if [ -z "$DNS" ]; then
+    DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+    DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
+fi
 case $DNS in
   "$ALIAS"-*) ALIAS="$DNS" ;;
 esac
