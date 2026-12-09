@@ -269,27 +269,42 @@ local qry_params = {
   ssh = "uci.tailscale.flags.ssh",
 }
 
+-- Posted GUI values are tainted userdata. Pattern checks fail unless unwrapped,
+-- and a failed subnet check rejects the whole save, including SSH.
+local function postedString(value)
+  if value == nil then
+    return ""
+  end
+  if type(value) == "table" then
+    local parts = {}
+    for i = 1, #value do
+      parts[#parts + 1] = postedString(value[i])
+    end
+    return table.concat(parts, ",")
+  end
+  local ok, clean = pcall(string.untaint, value)
+  if ok and clean ~= nil and clean ~= "" then
+    return clean
+  end
+  return tostring(value)
+end
+
 local function validateSubnetList(value)
-  if value == nil or tostring(value) == "" then
+  local text = postedString(value)
+  if text == "" then
     return nil, T"Enter one or more IPv4 subnets, separated by commas"
   end
   local count = 0
-  for cidr in tostring(value):gmatch("[^,%s]+") do
-    local ip, prefix = cidr:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
-    local bits = tonumber(prefix)
-    if not ip or not bits or bits > 32 then
-      return nil, T"Use comma-separated IPv4 CIDRs, for example 192.168.0.0/24,10.0.0.0/24"
-    end
-    for octet in ip:gmatch("%d+") do
-      local number = tonumber(octet)
-      if not number or number > 255 then
-        return nil, T"Invalid IPv4 address"
-      end
+  for cidr in text:gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
+    local a, b, c, d, bits = cidr:match("^([0-9]+)%.([0-9]+)%.([0-9]+)%.([0-9]+)/([0-9]+)$")
+    a, b, c, d, bits = tonumber(a), tonumber(b), tonumber(c), tonumber(d), tonumber(bits)
+    if not a or a > 255 or b > 255 or c > 255 or d > 255 or not bits or bits > 32 then
+      return nil, T"Invalid subnet"
     end
     count = count + 1
   end
   if count == 0 then
-    return nil, T"Enter one or more IPv4 subnets, separated by commas"
+    return nil, T"Enter subnets like 192.168.100.0/24,192.168.253.0/30"
   end
   return true
 end
@@ -399,17 +414,17 @@ TSUP=$(uci -q get tailscale.flags.tsup)
 # MagicDNS hostnames cannot contain spaces or capitals
 ALIAS=$(printf '%s' "$ALIAS" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]\+/-/g; s/[^a-z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//')
 
-# One field can hold several CIDRs. Exit-node defaults are not subnet routes.
-ROUTES=$(printf '%s' "$SUBNET" | tr ',' ' ' | awk '{
-  out = ""
-  for (i = 1; i <= NF; i++) {
-    if ($i != "0.0.0.0/0" && $i != "::/0") {
-      if (out != "") out = out ","
-      out = out $i
-    }
+# Keep every subnet already advertised as well as the ones in the form.
+# A save that only displayed the first route must not drop the rest.
+LIVE_ROUTES=$("$TSBIN" debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[*]')
+ROUTES=$(printf '%s\n' "$SUBNET" "$LIVE_ROUTES" | tr ',' '\n' | tr ' ' '\n' | awk '
+  $0 != "" && $0 != "0.0.0.0/0" && $0 != "::/0" && !seen[$0] {
+    seen[$0] = 1
+    if (out != "") out = out ","
+    out = out $0
   }
-  print out
-}')
+  END { print out }
+')
 
 if [ "$TSUP" = "0" ]; then
     logger -t tailscale-flags "tailscale down"
@@ -446,11 +461,22 @@ fi
 if [ "$RESET" = "1" ]; then
     logger -t tailscale-flags "tailscale up --reset $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG"
     OUT=$("$TSBIN" up --reset $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG 2>&1)
+    RC=$?
 else
-    logger -t tailscale-flags "tailscale set $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG"
-    OUT=$("$TSBIN" set $RISK_ARG $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG 2>&1)
+    # SSH is its own change so a route update cannot block it.
+    logger -t tailscale-flags "tailscale set $SSH_ARG"
+    OUT=$("$TSBIN" set $RISK_ARG $SSH_ARG 2>&1)
+    RC=$?
+    logger -t tailscale-flags "ssh rc=$RC $OUT"
+    logger -t tailscale-flags "tailscale set $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG"
+    OUT2=$("$TSBIN" set $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG 2>&1)
+    RC2=$?
+    logger -t tailscale-flags "routes rc=$RC2 $OUT2"
+    OUT="$OUT $OUT2"
+    if [ "$RC" -eq 0 ]; then
+        RC=$RC2
+    fi
 fi
-RC=$?
 logger -t tailscale-flags "rc=$RC $OUT"
 
 LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.HostName')
