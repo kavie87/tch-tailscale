@@ -16,7 +16,8 @@ if [ -f /root/tailscale/tailscale -a -z "$XTRAS_REMOVE" ]; then
 # Extract the applied flags from the tailscale install
   SERVICE=$(/etc/init.d/tailscale status)
   RUNNING=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.WantRunning')
-  ALIAS=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.Hostname')
+  ALIAS=$(tailscale status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName' | sed 's/\..*//; s/\.$//')
+  [ -z "$ALIAS" ] && ALIAS=$(tailscale debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.Hostname')
   SSH=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.RunSSH')
   ROUTES=$(tailscale debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[*]')
   # jsonfilter prints one route per line. Keep every subnet, not only the first.
@@ -102,8 +103,8 @@ fi
   cat <<"CRD" > /www/cards/004_tailscale.lp
 --pretranslated: do not change this file
  ngx.print('<style>\
-.row>div.span3:has(#gateway-card-temps){height:auto !important;}\
-.smallcard:has(#gateway-card-temps) .content{height:auto !important;overflow:visible !important;padding-bottom:18px !important;}\
+.smallcard:has(#gateway-card-temps) .content{display:flex !important;flex-direction:column !important;justify-content:center !important;overflow:hidden !important;}\
+.smallcard:has(#gateway-card-temps) .content>.simple-desc{padding-top:0 !important;margin:0 !important;line-height:17px !important;}\
 #tailscaletab .subinfos{margin:2px 0 0 0;padding:0;}\
 #tailscaletab .subinfos>div{\
 	float:none !important;\
@@ -142,9 +143,18 @@ local content = {
 }
 content_helper.getExactContent(content)
 
+-- The GUI process does not have /usr/sbin on PATH, so a bare "tailscale" fails
+-- and the card falls back to the stale UCI alias.
+local TS = "/usr/sbin/tailscale"
+local JF = "/usr/bin/jsonfilter"
+do
+  local f = io.open(TS, "r")
+  if f then f:close() else TS = "/root/tailscale/tailscale" end
+end
+
 -- Card should follow live Tailscale prefs (CLI/GUI), not stale UCI copies
 local function ts_pref(expr)
-  local cmd = io.popen("tailscale debug prefs 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  local cmd = io.popen(TS .. " debug prefs 2>/dev/null | " .. JF .. " -e '" .. expr .. "'")
   if not cmd then
     return ""
   end
@@ -168,7 +178,7 @@ elseif live_up == "false" then
 end
 
 local function ts_status(expr)
-  local cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  local cmd = io.popen(TS .. " status --json 2>/dev/null | " .. JF .. " -e '" .. expr .. "'")
   if not cmd then
     return ""
   end
@@ -185,13 +195,13 @@ end
 -- `tailscale status` prints the machine name the admin console shows.
 -- Prefs Hostname is only what this box requested, which can be shorter.
 local function status_machine_name()
-  local ipcmd = io.popen("tailscale ip -4 2>/dev/null")
+  local ipcmd = io.popen(TS .. " ip -4 2>/dev/null")
   local ip4 = ""
   if ipcmd then
     ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
     ipcmd:close()
   end
-  local st = io.popen("tailscale status 2>/dev/null")
+  local st = io.popen(TS .. " status 2>/dev/null")
   if not st then
     return ""
   end
@@ -212,7 +222,7 @@ local function status_machine_name()
 end
 
 local function first_dns_name()
-  local cmd = io.popen("tailscale status --json 2>/dev/null")
+  local cmd = io.popen(TS .. " status --json 2>/dev/null")
   if not cmd then
     return ""
   end
@@ -242,20 +252,28 @@ if live_host ~= "" then
   content.alias = live_host
 end
 
-local live_routes = {}
-local seen_route = {}
-local function add_routes(raw)
+local function cidr_list(raw)
+  local list, seen = {}, {}
   for cidr in tostring(raw):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
-    if cidr ~= "0.0.0.0/0" and not seen_route[cidr] then
-      seen_route[cidr] = true
-      live_routes[#live_routes + 1] = cidr
+    if cidr ~= "0.0.0.0/0" and not seen[cidr] then
+      seen[cidr] = true
+      list[#list + 1] = cidr
     end
   end
+  return list, seen
 end
-add_routes(ts_pref("@.AdvertiseRoutes[*]"))
-add_routes(ts_status("@.Self.PrimaryRoutes[*]"))
-if #live_routes > 0 then
-  content.subnet = table.concat(live_routes, ",")
+local advertised = cidr_list(ts_pref("@.AdvertiseRoutes[*]"))
+local _, approved_set = cidr_list(ts_status("@.Self.PrimaryRoutes[*]"))
+local subnet_state = "None"
+if #advertised > 0 then
+  subnet_state = "Approved"
+  for _, cidr in ipairs(advertised) do
+    if not approved_set[cidr] then
+      subnet_state = "Pending"
+      break
+    end
+  end
+  content.subnet = table.concat(advertised, ",")
 end
 
 local TSstate = content.tailscaleEnabled or "0"
@@ -299,38 +317,8 @@ if TSstate == "1" then
   ngx.print('\
 			<div class="subinfos">\
 				<div>'); ngx.print(T"Device Alias"..": "); ngx.print('<strong>'); ngx.print(content.alias); ngx.print('</strong></div>\
-				<div>'); ngx.print(T"Subnet routes"..":"); ngx.print('</div>\
+				<div>'); ngx.print(T"Subnet routes"..": "); ngx.print('<strong>'); ngx.print(subnet_state); ngx.print('</strong></div>\
 ')
-  local subnet_text = content.subnet
-  local untainted, clean = pcall(string.untaint, subnet_text)
-  if untainted and type(clean) == "string" and clean ~= "" then
-    subnet_text = clean
-  end
-  subnet_text = tostring(subnet_text or "")
-  local printed_route = false
-  local rest = subnet_text
-  while rest ~= "" do
-    local comma = rest:find(",", 1, true)
-    local part
-    if comma then
-      part = rest:sub(1, comma - 1)
-      rest = rest:sub(comma + 1)
-    else
-      part = rest
-      rest = ""
-    end
-    local left, right = 1, #part
-    while left <= right and part:sub(left, left) == " " do left = left + 1 end
-    while right >= left and part:sub(right, right) == " " do right = right - 1 end
-    part = part:sub(left, right)
-    if part ~= "" then
-      printed_route = true
-      ngx.print('<div><strong>'); ngx.print(part); ngx.print('</strong></div>\n')
-    end
-  end
-  if not printed_route and subnet_text ~= "" then
-    ngx.print('<div><strong>'); ngx.print(subnet_text); ngx.print('</strong></div>\n')
-  end
   ngx.print('\
 				<div>'); ngx.print(T"Exit Node"..": "); ngx.print('<strong>'); ngx.print(content.isexit); ngx.print('</strong></div>\
 				<div>'); ngx.print(T"SSH Enabled"..": "); ngx.print('<strong>'); ngx.print(content.ssh); ngx.print('</strong></div>\
@@ -425,8 +413,15 @@ local qry_valid = {
 
 local qry_data,qry_helpmsg = post_helper.handleQuery(qry_params,qry_valid)
 
+local TS = "/usr/sbin/tailscale"
+local JF = "/usr/bin/jsonfilter"
+do
+  local f = io.open(TS, "r")
+  if f then f:close() else TS = "/root/tailscale/tailscale" end
+end
+
 local function ts_pref(expr)
-  local cmd = io.popen("tailscale debug prefs 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  local cmd = io.popen(TS .. " debug prefs 2>/dev/null | " .. JF .. " -e '" .. expr .. "'")
   if not cmd then
     return ""
   end
@@ -439,7 +434,7 @@ end
 qry_data["reset"] = "0"
 
 local function ts_status(expr)
-  local cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  local cmd = io.popen(TS .. " status --json 2>/dev/null | " .. JF .. " -e '" .. expr .. "'")
   if not cmd then
     return ""
   end
@@ -475,13 +470,13 @@ if not validation_failed then
     return value:match("^([^%.]+)") or ""
   end
   local function status_machine_name()
-    local ipcmd = io.popen("tailscale ip -4 2>/dev/null")
+    local ipcmd = io.popen(TS .. " ip -4 2>/dev/null")
     local ip4 = ""
     if ipcmd then
       ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
       ipcmd:close()
     end
-    local st = io.popen("tailscale status 2>/dev/null")
+    local st = io.popen(TS .. " status 2>/dev/null")
     if not st then
       return ""
     end
@@ -501,7 +496,7 @@ if not validation_failed then
     return ""
   end
   local function first_dns_name()
-    local cmd = io.popen("tailscale status --json 2>/dev/null")
+    local cmd = io.popen(TS .. " status --json 2>/dev/null")
     if not cmd then
       return ""
     end
@@ -586,7 +581,7 @@ ALIAS=$(printf '%s' "$ALIAS" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]\+/-/g; s/[^a-
 
 # Keep every subnet already advertised as well as the ones in the form.
 # A save that only displayed the first route must not drop the rest.
-LIVE_ROUTES=$("$TSBIN" debug prefs 2>/dev/null | jsonfilter -e '@.AdvertiseRoutes[*]')
+LIVE_ROUTES=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.AdvertiseRoutes[*]')
 ROUTES=$(printf '%s\n' "$SUBNET" "$LIVE_ROUTES" | tr ',' '\n' | tr ' ' '\n' | awk '
   $0 != "" && $0 != "0.0.0.0/0" && $0 != "::/0" && !seen[$0] {
     seen[$0] = 1
@@ -622,9 +617,9 @@ else
 fi
 
 # DNSName is the machine name shown in the Tailscale admin console.
-DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+DNS=$("$TSBIN" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName')
 DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
-REQUESTED=$("$TSBIN" debug prefs 2>/dev/null | jsonfilter -e '@.Hostname')
+REQUESTED=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.Hostname')
 
 # Only push a hostname when the GUI alias is a real change. Saving SSH or
 # subnets must not rename the machine back to a stale shorter name.
@@ -659,7 +654,7 @@ logger -t tailscale-flags "rc=$RC $OUT"
 # After a rename, show the name Tailscale accepted (it may add -1).
 # Otherwise keep the admin console name so the GUI stays in sync.
 if [ -n "$HOST_ARG" ]; then
-    LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+    LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName')
     LIVE_HOST=$(printf '%s' "$LIVE_HOST" | sed 's/\..*//; s/\.$//')
     case "$LIVE_HOST" in
         "$ALIAS"|"$ALIAS"-*) ALIAS="$LIVE_HOST" ;;
