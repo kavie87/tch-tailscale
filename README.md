@@ -72,7 +72,11 @@ After install, approve the device (and advertised subnet routes) in the [Tailsca
 
 ## Gateway web UI card
 
-`tch-gui-unhide-xtra.tailscale` is not run by itself. Copy it into the same directory as [tch-gui-unhide](https://github.com/seud0nym/tch-gui-unhide), then run that tool. It adds a Tailscale card when `/root/tailscale/tailscale` is already installed.
+`./tailscale-setup` adds the Tailscale home-page card when [tch-gui-unhide](https://github.com/seud0nym/tch-gui-unhide) is already on the gateway. It downloads `tch-gui-unhide-xtra.tailscale` into that script's directory and runs `./tch-gui-unhide -y`. That reapplies the GUI unlock, which is what registers the card.
+
+If Tailscale is already installed, run `./tailscale-setup -y` again. It will not reinstall the VPN. It will add the card.
+
+The extra script is not run by itself. Without `tch-gui-unhide` on the gateway, the installer leaves the card out and says so.
 
 ## Requirements
 

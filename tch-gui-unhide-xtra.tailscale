@@ -25,7 +25,10 @@ if [ -f /root/tailscale/tailscale -a -z "$XTRAS_REMOVE" ]; then
   EXIT="0"
   printf '%s\n' "$ROUTES" | grep -q '0.0.0.0/0' && EXIT="1"
 
-  if [ "$SERVICE" = "running" ]; then
+  # procd status is not always the word "running". A live 100.x address
+  # means the node is up, and the card's init script only starts tailscaled
+  # when this UCI flag is 1.
+  if /usr/sbin/tailscale ip -4 >/dev/null 2>&1 || [ "$SERVICE" = "running" ]; then
     SERVICE="1"
   else
     SERVICE="0"

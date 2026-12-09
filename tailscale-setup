@@ -14,6 +14,7 @@ By default, it will install the latest release $(echo -e "\033[1m($LATEST)\033[0
 binaries from here: $(echo -e "\033[1;34m\033[4mhttps://pkgs.tailscale.com/stable/\033[0m")
 
 The web GUI stays LAN-only unless you pass -g.
+If tch-gui-unhide is already on the gateway, the Tailscale card is added too.
 
 Usage: tailscale-setup [options]
 
@@ -199,9 +200,9 @@ install() {
   if [ ! -z "$CURRENT" ] ; then 
     echo -e "${ORANGE}[$SCRIPT] Tailscale is already installed and its version is $CURRENT"
     echo -e "${ORANGE}[$SCRIPT] Run $SCRIPT -i to check for a newer version and upgrade${NC}"
-    echo -e "${RED}[$SCRIPT] Aborting Install...${NC}"
     echo -e "${ORANGE}[$SCRIPT] $(/usr/sbin/tailscale status | grep Tailscale || echo -e "${GREEN}Tailscale is running")${NC}"
-    exit 2
+    install_gui_card
+    exit $?
   fi
 
 # Check the latest version of Tailscale
@@ -361,6 +362,7 @@ EOF
   # echo "${NC}[$SCRIPT] Visit the following link to authorise this tailscale installation${NC}"
   /usr/sbin/tailscale $FLAGS
 
+  install_gui_card
   exit
 }
 
@@ -703,6 +705,51 @@ enable_gui_over_tailscale() {
   return 0
 }
 
+# The home-page card is tch-gui-unhide-xtra.tailscale. It must sit beside
+# tch-gui-unhide and is applied by running that tool, not by executing the extra.
+install_gui_card() {
+  XTRA_NAME="tch-gui-unhide-xtra.tailscale"
+  XTRA_URL="https://raw.githubusercontent.com/kavie87/tch-tailscale/main/$XTRA_NAME"
+  UNHIDE=""
+
+  for candidate in /root/tch-gui-unhide /tmp/tch-gui-unhide ./tch-gui-unhide; do
+    if [ -f "$candidate" ]; then
+      UNHIDE="$candidate"
+      break
+    fi
+  done
+  if [ -z "$UNHIDE" ]; then
+    UNHIDE=$(find /root /tmp /overlay -maxdepth 3 -type f -name tch-gui-unhide 2>/dev/null | head -n1)
+  fi
+  if [ -z "$UNHIDE" ] || [ ! -f "$UNHIDE" ]; then
+    echo -e "${ORANGE}[$SCRIPT] tch-gui-unhide was not found, so the Tailscale card was not added.${NC}"
+    echo -e "${ORANGE}[$SCRIPT] Install tch-gui-unhide, then run $SCRIPT again.${NC}"
+    return 0
+  fi
+  if [ ! -e /root/tailscale/tailscale ]; then
+    echo -e "${ORANGE}[$SCRIPT] /root/tailscale/tailscale is missing, so the Tailscale card was not added.${NC}"
+    return 0
+  fi
+
+  DIR=$(dirname "$UNHIDE")
+  echo -e "${NC}[$SCRIPT] Adding the Tailscale card (this re-runs tch-gui-unhide)...${NC}"
+  if ! curl -kL --max-time 60 -o "$DIR/$XTRA_NAME" "$XTRA_URL"; then
+    echo -e "${RED}[$SCRIPT] ERROR! Could not download $XTRA_NAME.${NC}"
+    return 1
+  fi
+  chmod +x "$DIR/$XTRA_NAME" "$UNHIDE"
+  (
+    cd "$DIR" || exit 1
+    ./tch-gui-unhide -y
+  )
+  if [ -f /www/cards/004_tailscale.lp ]; then
+    echo -e "${GREEN}[$SCRIPT] Tailscale card installed. Refresh the gateway GUI.${NC}"
+    return 0
+  fi
+  echo -e "${ORANGE}[$SCRIPT] tch-gui-unhide finished, but /www/cards/004_tailscale.lp is missing.${NC}"
+  return 1
+}
+
 while getopts a:cdiruyUg option ; do
     case $option in
         a)  ALIAS="${OPTARG}";;
@@ -729,6 +776,7 @@ if [ "$GUI" = "Y" ]; then
   fi
   if [ -n "$CURRENT" ]; then
     enable_gui_over_tailscale
+    install_gui_card
     exit $?
   fi
 fi
