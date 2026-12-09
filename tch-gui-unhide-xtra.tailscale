@@ -160,9 +160,30 @@ elseif live_up == "false" then
   content.TSup = "0"
 end
 
-local live_host = ts_pref("@.Hostname")
+-- status HostName is the name shown in the Tailscale admin console.
+-- debug prefs Hostname is only what this box last requested, and it can differ.
+local live_host = ""
+local status_cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '@.Self.HostName'")
+if status_cmd then
+  live_host = status_cmd:read("*l") or ""
+  status_cmd:close()
+end
+if live_host == "" then
+  live_host = ts_pref("@.Hostname")
+end
 if live_host ~= "" then
   content.alias = live_host
+end
+
+local live_routes_raw = ts_pref("@.AdvertiseRoutes[*]")
+local live_routes = {}
+for cidr in tostring(live_routes_raw):gmatch("[%d%.:a-fA-F]+/%d+") do
+  if cidr ~= "0.0.0.0/0" and cidr ~= "::/0" then
+    live_routes[#live_routes + 1] = cidr
+  end
+end
+if #live_routes > 0 then
+  content.subnet = table.concat(live_routes, ",")
 end
 
 local TSstate = content.tailscaleEnabled or "0"
@@ -206,7 +227,7 @@ if TSstate == "1" then
   ngx.print('\
 			<div class="subinfos">\
 				<div>'); ngx.print(T"Device Alias"..": "); ngx.print('<strong>'); ngx.print(content.alias); ngx.print('</strong></div>\
-				<div>'); ngx.print(T"Subnet route"..": "); ngx.print('<strong>'); ngx.print(content.subnet); ngx.print('</strong></div>\
+				<div>'); ngx.print(T"Subnet routes"..": "); ngx.print('<strong>'); ngx.print(content.subnet); ngx.print('</strong></div>\
 				<div>'); ngx.print(T"Exit Node"..": "); ngx.print('<strong>'); ngx.print(content.isexit); ngx.print('</strong></div>\
 				<div>'); ngx.print(T"SSH Enabled"..": "); ngx.print('<strong>'); ngx.print(content.ssh); ngx.print('</strong></div>\
 			</div>\
@@ -247,12 +268,37 @@ local qry_params = {
   ssh = "uci.tailscale.flags.ssh",
 }
 
+local function validateSubnetList(value)
+  if value == nil or tostring(value) == "" then
+    return nil, T"Enter one or more IPv4 subnets, separated by commas"
+  end
+  local count = 0
+  for cidr in tostring(value):gmatch("[^,%s]+") do
+    local ip, prefix = cidr:match("^(%d+%.%d+%.%d+%.%d+)/(%d+)$")
+    local bits = tonumber(prefix)
+    if not ip or not bits or bits > 32 then
+      return nil, T"Use comma-separated IPv4 CIDRs, for example 192.168.0.0/24,10.0.0.0/24"
+    end
+    for octet in ip:gmatch("%d+") do
+      local number = tonumber(octet)
+      if not number or number > 255 then
+        return nil, T"Invalid IPv4 address"
+      end
+    end
+    count = count + 1
+  end
+  if count == 0 then
+    return nil, T"Enter one or more IPv4 subnets, separated by commas"
+  end
+  return true
+end
+
 local qry_valid = {
   tailscaleEnabled = post_helper.validateBoolean,
   port = post_helper.validateStringIsPort,
   TSup = post_helper.validateBoolean,
   alias = post_helper.validateNonEmptyString,
-  subnet = post_helper.validateIPAndSubnet(4),
+  subnet = validateSubnetList,
   isexit = post_helper.validateBoolean,
   reset = post_helper.validateBoolean,
   ssh = post_helper.validateBoolean,
@@ -288,9 +334,27 @@ if ngx.var.request_method ~= "POST" then
   elseif live_up == "false" then
     qry_data["TSup"] = "0"
   end
-  local live_host = ts_pref("@.Hostname")
+  local live_host = ""
+  local status_cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '@.Self.HostName'")
+  if status_cmd then
+    live_host = status_cmd:read("*l") or ""
+    status_cmd:close()
+  end
+  if live_host == "" then
+    live_host = ts_pref("@.Hostname")
+  end
   if live_host ~= "" then
     qry_data["alias"] = live_host
+  end
+  local live_routes_raw = ts_pref("@.AdvertiseRoutes[*]")
+  local live_routes = {}
+  for cidr in tostring(live_routes_raw):gmatch("[%d%.:a-fA-F]+/%d+") do
+    if cidr ~= "0.0.0.0/0" and cidr ~= "::/0" then
+      live_routes[#live_routes + 1] = cidr
+    end
+  end
+  if #live_routes > 0 then
+    qry_data["subnet"] = table.concat(live_routes, ",")
   end
 end
 
@@ -308,7 +372,7 @@ ngx.print(ui_helper.createHeader(T"TailScale",false,true),'\
       <legend>',T"Flags",'</legend>',
         ui_helper.createSwitch(T"Tailscale Up","TSup",qry_data["TSup"],nil,qry_helpmsg["TSup"]),
         ui_helper.createInputText(T"Alias","alias",qry_data["alias"],nil,qry_helpmsg["alias"]),
-        ui_helper.createInputText(T"Subnet","subnet",qry_data["subnet"],nil,qry_helpmsg["subnet"]),
+        ui_helper.createInputText(T"Subnets","subnet",qry_data["subnet"],nil,qry_helpmsg["subnet"]),
         ui_helper.createSwitch(T"Exit Node","isexit",qry_data["isexit"],nil,qry_helpmsg["isexit"]),
         ui_helper.createSwitch(T"Reset","reset",qry_data["reset"],nil,qry_helpmsg["reset"]),
         ui_helper.createSwitch(T"SSH","ssh",qry_data["ssh"],nil,qry_helpmsg["ssh"]),
@@ -331,27 +395,30 @@ EXIT=$(uci -q get tailscale.flags.exit)
 SSH=$(uci -q get tailscale.flags.ssh)
 TSUP=$(uci -q get tailscale.flags.tsup)
 
-# MagicDNS hostnames cannot contain spaces; keep GUI and Tailscale in sync
-ALIAS=$(printf '%s' "$ALIAS" | sed 's/[[:space:]]\+/-/g')
-uci -q set tailscale.flags.alias="$ALIAS"
+# MagicDNS hostnames cannot contain spaces or capitals
+ALIAS=$(printf '%s' "$ALIAS" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]\+/-/g; s/[^a-z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//')
+
+# One field can hold several CIDRs. Exit-node defaults are not subnet routes.
+ROUTES=$(printf '%s' "$SUBNET" | tr ',' ' ' | awk '{
+  out = ""
+  for (i = 1; i <= NF; i++) {
+    if ($i != "0.0.0.0/0" && $i != "::/0") {
+      if (out != "") out = out ","
+      out = out $i
+    }
+  }
+  print out
+}')
 
 if [ "$TSUP" = "0" ]; then
     logger -t tailscale-flags "tailscale down"
     "$TSBIN" down
+    uci -q set tailscale.flags.alias="$ALIAS"
+    uci -q set tailscale.flags.subnet="$ROUTES"
     uci -q set tailscale.flags.reset="0"
     uci -q commit tailscale
     exit 0
 fi
-
-LIVE_HOST=$("$TSBIN" debug prefs 2>/dev/null | jsonfilter -e '@.Hostname')
-
-RESET_ARG=""
-# --reset is required to rename; also honour the one-shot GUI switch
-if [ "$RESET" = "1" ] || [ -n "$ALIAS" -a "$LIVE_HOST" != "$ALIAS" ]; then
-    RESET_ARG="--reset"
-fi
-uci -q set tailscale.flags.reset="0"
-uci -q commit tailscale
 
 if [ "$EXIT" = "0" ]; then
     EXIT_ARG="--advertise-exit-node=false"
@@ -359,16 +426,39 @@ else
     EXIT_ARG="--advertise-exit-node"
 fi
 
-# Missing ssh UCI must not disable Tailscale SSH (CLI does not write UCI)
+# Turning SSH off prompts unless the risk is accepted. That prompt would hang the GUI.
 if [ "$SSH" = "0" ]; then
     SSH_ARG="--ssh=false"
+    RISK_ARG="--accept-risk=lose-ssh"
 else
     SSH_ARG="--ssh"
+    RISK_ARG=""
 fi
 
-logger -t tailscale-flags "tailscale up $RESET_ARG $EXIT_ARG --advertise-routes=$SUBNET --hostname=$ALIAS $SSH_ARG"
+HOST_ARG=""
+if [ -n "$ALIAS" ]; then
+    HOST_ARG="--hostname=$ALIAS"
+fi
 
-"$TSBIN" up $RESET_ARG $EXIT_ARG --advertise-routes="$SUBNET" --hostname="$ALIAS" $SSH_ARG
+# Reset is the one-shot switch. A normal save must not pass --reset: that logs
+# the node out and waits for a browser login, so the GUI change never applies.
+if [ "$RESET" = "1" ]; then
+    logger -t tailscale-flags "tailscale up --reset $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG"
+    OUT=$("$TSBIN" up --reset $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG 2>&1)
+else
+    logger -t tailscale-flags "tailscale set $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG"
+    OUT=$("$TSBIN" set $RISK_ARG $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG 2>&1)
+fi
+RC=$?
+logger -t tailscale-flags "rc=$RC $OUT"
+
+LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.HostName')
+[ -n "$LIVE_HOST" ] && ALIAS="$LIVE_HOST"
+uci -q set tailscale.flags.alias="$ALIAS"
+uci -q set tailscale.flags.subnet="$ROUTES"
+uci -q set tailscale.flags.reset="0"
+uci -q commit tailscale
+exit $RC
 FLG
   cat <<"SRV" > /etc/init.d/tailscale
 #!/bin/sh /etc/rc.common
