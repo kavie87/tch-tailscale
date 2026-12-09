@@ -161,13 +161,21 @@ elseif live_up == "false" then
   content.TSup = "0"
 end
 
--- status HostName is the name shown in the Tailscale admin console.
--- debug prefs Hostname is only what this box last requested, and it can differ.
-local live_host = ""
-local status_cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '@.Self.HostName'")
-if status_cmd then
-  live_host = status_cmd:read("*l") or ""
-  status_cmd:close()
+local function ts_status(expr)
+  local cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  if not cmd then
+    return ""
+  end
+  local val = cmd:read("*a") or ""
+  cmd:close()
+  return (val:gsub("%s+$", ""))
+end
+
+-- Admin console name is the MagicDNS label (dja0231-main-1), not the
+-- hostname this box requested (dja0231-main).
+local live_host = ts_status("@.Self.DNSName"):gsub("%.$", ""):match("^([^%.]+)") or ""
+if live_host == "" then
+  live_host = ts_status("@.Self.HostName")
 end
 if live_host == "" then
   live_host = ts_pref("@.Hostname")
@@ -176,13 +184,18 @@ if live_host ~= "" then
   content.alias = live_host
 end
 
-local live_routes_raw = ts_pref("@.AdvertiseRoutes[*]")
 local live_routes = {}
-for cidr in tostring(live_routes_raw):gmatch("[%d%.:a-fA-F]+/%d+") do
-  if cidr ~= "0.0.0.0/0" and cidr ~= "::/0" then
-    live_routes[#live_routes + 1] = cidr
+local seen_route = {}
+local function add_routes(raw)
+  for cidr in tostring(raw):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
+    if cidr ~= "0.0.0.0/0" and not seen_route[cidr] then
+      seen_route[cidr] = true
+      live_routes[#live_routes + 1] = cidr
+    end
   end
 end
+add_routes(ts_pref("@.AdvertiseRoutes[*]"))
+add_routes(ts_status("@.Self.PrimaryRoutes[*]"))
 if #live_routes > 0 then
   content.subnet = table.concat(live_routes, ",")
 end
@@ -335,9 +348,26 @@ end
 -- Reset is one-shot: apply with this save, then always show Off
 qry_data["reset"] = "0"
 
--- CLI `tailscale up --ssh` does not write UCI. On GET, show live prefs so
--- saving the modal persists ssh/tsup/alias and flags cannot turn SSH off.
-if ngx.var.request_method ~= "POST" then
+local function ts_status(expr)
+  local cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '" .. expr .. "'")
+  if not cmd then
+    return ""
+  end
+  local val = cmd:read("*a") or ""
+  cmd:close()
+  return (val:gsub("%s+$", ""))
+end
+
+-- After a successful save the page would otherwise keep the submitted name
+-- and the single subnet. Show the tailnet, unless this post failed validation.
+local validation_failed = false
+if qry_helpmsg then
+  for _, _ in pairs(qry_helpmsg) do
+    validation_failed = true
+    break
+  end
+end
+if not validation_failed then
   local live_ssh = ts_pref("@.RunSSH")
   if live_ssh == "true" then
     qry_data["ssh"] = "1"
@@ -350,11 +380,9 @@ if ngx.var.request_method ~= "POST" then
   elseif live_up == "false" then
     qry_data["TSup"] = "0"
   end
-  local live_host = ""
-  local status_cmd = io.popen("tailscale status --json 2>/dev/null | jsonfilter -e '@.Self.HostName'")
-  if status_cmd then
-    live_host = status_cmd:read("*l") or ""
-    status_cmd:close()
+  local live_host = ts_status("@.Self.DNSName"):gsub("%.$", ""):match("^([^%.]+)") or ""
+  if live_host == "" then
+    live_host = ts_status("@.Self.HostName")
   end
   if live_host == "" then
     live_host = ts_pref("@.Hostname")
@@ -362,13 +390,18 @@ if ngx.var.request_method ~= "POST" then
   if live_host ~= "" then
     qry_data["alias"] = live_host
   end
-  local live_routes_raw = ts_pref("@.AdvertiseRoutes[*]")
   local live_routes = {}
-  for cidr in tostring(live_routes_raw):gmatch("[%d%.:a-fA-F]+/%d+") do
-    if cidr ~= "0.0.0.0/0" and cidr ~= "::/0" then
-      live_routes[#live_routes + 1] = cidr
+  local seen_route = {}
+  local function add_routes(raw)
+    for cidr in tostring(raw):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
+      if cidr ~= "0.0.0.0/0" and not seen_route[cidr] then
+        seen_route[cidr] = true
+        live_routes[#live_routes + 1] = cidr
+      end
     end
   end
+  add_routes(ts_pref("@.AdvertiseRoutes[*]"))
+  add_routes(ts_status("@.Self.PrimaryRoutes[*]"))
   if #live_routes > 0 then
     qry_data["subnet"] = table.concat(live_routes, ",")
   end
@@ -451,6 +484,14 @@ else
     RISK_ARG=""
 fi
 
+# The admin machine name can be dja0231-main-1 while the form still says
+# dja0231-main. Keep the MagicDNS name instead of shortening it.
+DNS=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
+case $DNS in
+  "$ALIAS"-*) ALIAS="$DNS" ;;
+esac
+
 HOST_ARG=""
 if [ -n "$ALIAS" ]; then
     HOST_ARG="--hostname=$ALIAS"
@@ -479,7 +520,9 @@ else
 fi
 logger -t tailscale-flags "rc=$RC $OUT"
 
-LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.HostName')
+LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.DNSName')
+LIVE_HOST=$(printf '%s' "$LIVE_HOST" | sed 's/\..*//; s/\.$//')
+[ -z "$LIVE_HOST" ] && LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | jsonfilter -e '@.Self.HostName')
 [ -n "$LIVE_HOST" ] && ALIAS="$LIVE_HOST"
 uci -q set tailscale.flags.alias="$ALIAS"
 uci -q set tailscale.flags.subnet="$ROUTES"
