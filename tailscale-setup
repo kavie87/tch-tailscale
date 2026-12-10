@@ -863,6 +863,118 @@ prefetch_gui_card() {
   return 0
 }
 
+# Ask the modem's system resolver, with no DNS server address on the command.
+# A lookup name is not a DNS server and is not written into the modem.
+system_dns_resolves() {
+  command -v nslookup >/dev/null 2>&1 || return 1
+  if command -v timeout >/dev/null 2>&1; then
+    _dns_out=$(timeout 5 nslookup github.com 2>/dev/null)
+  else
+    _dns_out=$(nslookup github.com 2>/dev/null)
+  fi
+  printf '%s\n' "$_dns_out" | awk '
+    BEGIN { seen = 0; found = 0 }
+    /^Name:/ { seen = 1; next }
+    seen {
+      line = $0
+      while (match(line, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+        ip = substr(line, RSTART, RLENGTH)
+        if (ip != "127.0.0.1" && ip != "0.0.0.0") { found = 1; exit }
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+    END { if (found) exit 0; exit 1 }
+  '
+}
+
+# Self.Online is the local node. A peer can also be Online, so the first
+# "Online" in the full status document is not this node.
+tailscale_self_online() {
+  _ts=/usr/sbin/tailscale
+  if [ ! -x "$_ts" ]; then
+    _ts=/root/tailscale/tailscale
+  fi
+  if [ ! -x "$_ts" ]; then
+    command -v tailscale >/dev/null 2>&1 || return 1
+    _ts=tailscale
+  fi
+  if [ -x /usr/bin/jsonfilter ]; then
+    _online=$("$_ts" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.Online' | tr -d '[:space:]')
+  else
+    _online=$("$_ts" status --json 2>/dev/null | awk '
+      function count_char(s, ch,    i, n, c) {
+        n = 0
+        i = 1
+        while ((c = substr(s, i, 1)) != "") {
+          if (c == ch) n++
+          i++
+        }
+        return n
+      }
+      BEGIN { depth = 0; inself = 0; started = 0 }
+      {
+        if (!inself && index($0, "\"Self\"")) inself = 1
+        if (!inself) next
+        depth += count_char($0, "{") - count_char($0, "}")
+        if (depth > 0) started = 1
+        if (index($0, "\"Online\"")) {
+          if (index($0, "true")) { print "true"; exit }
+          if (index($0, "false")) { print "false"; exit }
+        }
+        if (started && depth <= 0) exit
+      }
+    ')
+  fi
+  [ "$_online" = "true" ]
+}
+
+# tch-gui-unhide can drop the modem's upstream DNS for a short time. Wait for
+# the system resolver, then for Tailscale, without restarting either one.
+wait_for_post_gui_connectivity() {
+  _limit=120
+  _step=5
+  _waited=0
+  echo -e "${NC}[$SCRIPT] Checking the system DNS resolver after the GUI update...${NC}"
+  while [ "$_waited" -le "$_limit" ]; do
+    if system_dns_resolves; then
+      if [ "$_waited" -eq 0 ]; then
+        echo -e "${GREEN}[$SCRIPT] System DNS is working.${NC}"
+      else
+        echo -e "${GREEN}[$SCRIPT] System DNS is working after ${_waited}s.${NC}"
+      fi
+      break
+    fi
+    if [ "$_waited" -ge "$_limit" ]; then
+      echo -e "${ORANGE}[$SCRIPT] WARNING: The GUI update finished, but the system DNS resolver did not recover within ${_limit} seconds.${NC}"
+      echo -e "${ORANGE}[$SCRIPT] DNS settings were not changed, and Tailscale was not restarted.${NC}"
+      return 1
+    fi
+    echo -e "${NC}[$SCRIPT] DNS is not responding yet (${_waited}s of ${_limit}s). Checking again in ${_step} seconds.${NC}"
+    sleep "$_step"
+    _waited=$((_waited + _step))
+  done
+  echo -e "${NC}[$SCRIPT] Checking Tailscale (tailscale status --json, Self.Online)...${NC}"
+  while [ "$_waited" -le "$_limit" ]; do
+    if tailscale_self_online; then
+      if [ "$_waited" -eq 0 ]; then
+        echo -e "${GREEN}[$SCRIPT] Tailscale is online.${NC}"
+      else
+        echo -e "${GREEN}[$SCRIPT] Tailscale is online after ${_waited}s.${NC}"
+      fi
+      return 0
+    fi
+    if [ "$_waited" -ge "$_limit" ]; then
+      break
+    fi
+    echo -e "${NC}[$SCRIPT] Tailscale is not online yet (${_waited}s of ${_limit}s). Checking again in ${_step} seconds.${NC}"
+    sleep "$_step"
+    _waited=$((_waited + _step))
+  done
+  echo -e "${ORANGE}[$SCRIPT] WARNING: System DNS recovered, but Tailscale is not online within ${_limit} seconds.${NC}"
+  echo -e "${ORANGE}[$SCRIPT] Tailscale was not restarted. Its DNS preference, name and routes were left as they were.${NC}"
+  return 1
+}
+
 # The home-page card is tch-gui-unhide-xtra.tailscale. It must sit beside
 # tch-gui-unhide and is applied by running that tool, not by executing the extra.
 install_gui_card() {
@@ -895,11 +1007,23 @@ install_gui_card() {
     cd "$DIR" || exit 1
     ./tch-gui-unhide -y
   )
+  _gui_ok=0
   if [ -f /www/cards/004_tailscale.lp ]; then
+    _gui_ok=1
     echo -e "${GREEN}[$SCRIPT] Tailscale card installed. Refresh the gateway GUI.${NC}"
+  else
+    echo -e "${ORANGE}[$SCRIPT] tch-gui-unhide finished, but /www/cards/004_tailscale.lp is missing.${NC}"
+  fi
+  _conn_ok=0
+  if wait_for_post_gui_connectivity; then
+    _conn_ok=1
+  fi
+  if [ "$_gui_ok" -eq 1 ] && [ "$_conn_ok" -eq 1 ]; then
     return 0
   fi
-  echo -e "${ORANGE}[$SCRIPT] tch-gui-unhide finished, but /www/cards/004_tailscale.lp is missing.${NC}"
+  if [ "$_gui_ok" -eq 1 ]; then
+    echo -e "${ORANGE}[$SCRIPT] WARNING: The Tailscale card is installed, but connectivity has not recovered. This is not a fully operational result.${NC}"
+  fi
   return 1
 }
 

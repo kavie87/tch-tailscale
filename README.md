@@ -124,6 +124,14 @@ If that download fails, Tailscale is still installed. Run `./tailscale-setup -y`
 
 The extra script is not run by itself. Without `tch-gui-unhide` on the gateway, the installer leaves the card out and says so.
 
+## Connectivity after a GUI update
+
+Installing or refreshing the card runs `tch-gui-unhide`. On a DJA0231 with firmware 20.3.c.0501 that update dropped the modem's automatically allocated upstream DNS for about 38 seconds. DNS then recovered on its own, and Tailscale came back online without a restart.
+
+After that GUI step, on a new install and on an existing `./tailscale-setup -y` or `./tailscale-setup -yg` run, the script checks the modem's system resolver. It looks up a name with `nslookup` and does not pass a DNS server. It retries every 5 seconds for up to 120 seconds. It does not edit `/etc/resolv.conf`, the generated upstream DNS files, or the Tailscale DNS preference, and it does not restart the mobile connection, DNSMasq, or Tailscale.
+
+When a lookup succeeds, it reads `tailscale status --json` and waits until `Self.Online` is true, or until the 120 seconds are used up. The card-installed message only means the GUI update finished. If DNS or Tailscale is still down when the wait ends, the script prints a warning and exits with an error so the run is not reported as fully operational. The node name, advertised routes, and other Tailscale settings are left as they were.
+
 ## Requirements
 
 - Firmware 20.3.c or newer with `CONFIG_TUN=y` (`zcat /proc/config.gz | grep CONFIG_TUN`)
