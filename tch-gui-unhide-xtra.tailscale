@@ -190,35 +190,39 @@ local function short_name(value)
   return value:match("^([^%.]+)") or ""
 end
 
--- `tailscale status` prints the machine name the admin console shows.
--- Prefs Hostname is only what this box requested, which can be shorter.
-local function status_machine_name()
-  local ipcmd = io.popen(TS .. " ip -4 2>/dev/null")
-  local ip4 = ""
-  if ipcmd then
-    ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
-    ipcmd:close()
+local function remember_name(name)
+  if name == nil or name == "" then
+    return
   end
-  local st = io.popen(TS .. " status 2>/dev/null")
-  if not st then
-    return ""
+  local path = "/root/tailscale/registered-name"
+  local current = ""
+  local rf = io.open(path, "r")
+  if rf then
+    current = (rf:read("*l") or ""):gsub("%s+$", "")
+    rf:close()
   end
-  local all = st:read("*a") or ""
-  st:close()
-  if ip4 == "" then
-    return ""
+  if current == name then
+    return
   end
-  for line in all:gmatch("[^\r\n]+") do
-    if line:find(ip4, 1, true) then
-      local name = line:match("^%S+%s+(%S+)")
-      if name and name ~= "" then
-        return short_name(name)
-      end
-    end
+  local wf = io.open(path, "w")
+  if wf then
+    wf:write(name, "\n")
+    wf:close()
   end
-  return ""
 end
 
+local function saved_name()
+  local rf = io.open("/root/tailscale/registered-name", "r")
+  if not rf then
+    return ""
+  end
+  local saved = short_name(rf:read("*l") or "")
+  rf:close()
+  return saved
+end
+
+-- Self.DNSName is the machine name registered on the tailnet.
+-- HostName is only the name this node requested, and it can be shorter.
 local function first_dns_name()
   local cmd = io.popen(TS .. " status --json 2>/dev/null")
   if not cmd then
@@ -231,23 +235,18 @@ local function first_dns_name()
   return short_name(dns)
 end
 
--- MagicDNS name (dja0231-main-1) is what the admin console shows.
--- The status table and prefs hostname can both be the shorter requested name.
 local live_host = first_dns_name()
 if live_host == "" then
   live_host = short_name(ts_status("@.Self.DNSName"))
 end
-if live_host == "" then
-  live_host = status_machine_name()
-end
-if live_host == "" then
-  live_host = ts_status("@.Self.HostName")
-end
-if live_host == "" then
-  live_host = ts_pref("@.Hostname")
-end
 if live_host ~= "" then
+  remember_name(live_host)
   content.alias = live_host
+else
+  live_host = saved_name()
+  if live_host ~= "" then
+    content.alias = live_host
+  end
 end
 
 local function cidr_list(raw)
@@ -378,6 +377,32 @@ local function postedString(value)
   return tostring(value)
 end
 
+local function validateAlias(value)
+  local text = value
+  if type(value) ~= "string" then
+    local ok, clean = pcall(function()
+      if type(value) == "table" then
+        return table.concat(value)
+      end
+      return string.untaint(value)
+    end)
+    if ok and type(clean) == "string" then
+      text = clean
+    else
+      text = ""
+    end
+  end
+  text = string.lower(tostring(text or ""))
+  text = text:gsub("%s+", "-")
+  text = text:gsub("[^a-z0-9-]", "-")
+  text = text:gsub("%-+", "-")
+  text = text:gsub("^-+", ""):gsub("-+$", "")
+  if #text > 63 or (not text:match("^[a-z0-9]$") and not text:match("^[a-z0-9][a-z0-9%-]*[a-z0-9]$")) then
+    return nil, T"Use a name like Telstra Modem. Letters, numbers and spaces only."
+  end
+  return true
+end
+
 local function validateSubnetList(value)
   local text = postedString(value)
   if text == "" then
@@ -402,7 +427,7 @@ local qry_valid = {
   tailscaleEnabled = post_helper.validateBoolean,
   port = post_helper.validateStringIsPort,
   TSup = post_helper.validateBoolean,
-  alias = post_helper.validateNonEmptyString,
+  alias = validateAlias,
   subnet = validateSubnetList,
   isexit = post_helper.validateBoolean,
   reset = post_helper.validateBoolean,
@@ -467,31 +492,34 @@ if not validation_failed then
     value = tostring(value or ""):gsub("%s+", ""):gsub("%.$", "")
     return value:match("^([^%.]+)") or ""
   end
-  local function status_machine_name()
-    local ipcmd = io.popen(TS .. " ip -4 2>/dev/null")
-    local ip4 = ""
-    if ipcmd then
-      ip4 = (ipcmd:read("*l") or ""):gsub("%s+$", "")
-      ipcmd:close()
+  local function remember_name(name)
+    if name == nil or name == "" then
+      return
     end
-    local st = io.popen(TS .. " status 2>/dev/null")
-    if not st then
+    local path = "/root/tailscale/registered-name"
+    local current = ""
+    local rf = io.open(path, "r")
+    if rf then
+      current = (rf:read("*l") or ""):gsub("%s+$", "")
+      rf:close()
+    end
+    if current == name then
+      return
+    end
+    local wf = io.open(path, "w")
+    if wf then
+      wf:write(name, "\n")
+      wf:close()
+    end
+  end
+  local function saved_name()
+    local rf = io.open("/root/tailscale/registered-name", "r")
+    if not rf then
       return ""
     end
-    local all = st:read("*a") or ""
-    st:close()
-    if ip4 == "" then
-      return ""
-    end
-    for line in all:gmatch("[^\r\n]+") do
-      if line:find(ip4, 1, true) then
-        local name = line:match("^%S+%s+(%S+)")
-        if name and name ~= "" then
-          return short_name(name)
-        end
-      end
-    end
-    return ""
+    local saved = short_name(rf:read("*l") or "")
+    rf:close()
+    return saved
   end
   local function first_dns_name()
     local cmd = io.popen(TS .. " status --json 2>/dev/null")
@@ -508,17 +536,14 @@ if not validation_failed then
   if live_host == "" then
     live_host = short_name(ts_status("@.Self.DNSName"))
   end
-  if live_host == "" then
-    live_host = status_machine_name()
-  end
-  if live_host == "" then
-    live_host = ts_status("@.Self.HostName")
-  end
-  if live_host == "" then
-    live_host = ts_pref("@.Hostname")
-  end
   if live_host ~= "" then
+    remember_name(live_host)
     qry_data["alias"] = live_host
+  else
+    live_host = saved_name()
+    if live_host ~= "" then
+      qry_data["alias"] = live_host
+    end
   end
   local live_routes = {}
   local seen_route = {}
@@ -573,9 +598,20 @@ SUBNET=$(uci -q get tailscale.flags.subnet)
 EXIT=$(uci -q get tailscale.flags.exit)
 SSH=$(uci -q get tailscale.flags.ssh)
 TSUP=$(uci -q get tailscale.flags.tsup)
+ORIG_ALIAS="$ALIAS"
+ORIG_SUBNET="$SUBNET"
+NAME_FILE="/root/tailscale/registered-name"
 
-# MagicDNS hostnames cannot contain spaces or capitals
+# MagicDNS names are lowercase. Spaces become single hyphens.
 ALIAS=$(printf '%s' "$ALIAS" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]\+/-/g; s/[^a-z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//')
+if ! printf '%s' "$ALIAS" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+    logger -t tailscale-flags "invalid alias, keeping the registered name"
+    if [ -s "$NAME_FILE" ]; then
+        ALIAS=$(sed -n '1s/[[:space:]]*$//p' "$NAME_FILE")
+    else
+        ALIAS=""
+    fi
+fi
 
 # Keep every subnet already advertised as well as the ones in the form.
 # A save that only displayed the first route must not drop the rest.
@@ -614,17 +650,26 @@ else
     RISK_ARG=""
 fi
 
-# DNSName is the machine name shown in the Tailscale admin console.
-DNS=$("$TSBIN" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName')
-DNS=$(printf '%s' "$DNS" | sed 's/\..*//; s/\.$//')
+machine_name() {
+    "$TSBIN" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName' | sed 's/\..*//; s/\.$//'
+}
+
+# DNSName is the machine name registered in the Tailscale admin console.
+# Hostname in prefs is only what this node last requested.
+DNS=$(machine_name)
 REQUESTED=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.Hostname')
 
-# Only push a hostname when the GUI alias is a real change. Saving SSH or
-# subnets must not rename the machine back to a stale shorter name.
+# Push a hostname only for a real rename. The assigned name may be the
+# requested name plus -1, and saving SSH or subnets must not change it.
+# Do not use --reset here: that logs the node out.
 HOST_ARG=""
-if [ -n "$ALIAS" ] && [ "$ALIAS" != "$DNS" ] && [ "$ALIAS" != "$REQUESTED" ]; then
-    HOST_ARG="--hostname=$ALIAS"
-fi
+case "$ALIAS" in
+    ""|"$DNS"|"$REQUESTED"|"$REQUESTED"-*)
+        ;;
+    *)
+        HOST_ARG="--hostname=$ALIAS"
+        ;;
+esac
 
 # Reset is the one-shot switch. A normal save must not pass --reset: that logs
 # the node out and waits for a browser login, so the GUI change never applies.
@@ -657,21 +702,58 @@ else
 fi
 logger -t tailscale-flags "rc=$RC $OUT"
 
-# After a rename, show the name Tailscale accepted (it may add -1).
-# Otherwise keep the admin console name so the GUI stays in sync.
+# After a rename, wait until Tailscale publishes the name it kept.
+# A duplicate request comes back as the requested name plus a numeric suffix.
+# Only a confirmed DNSName is stored, so a slow update cannot replace it
+# with the shorter requested name.
+CONFIRMED=0
 if [ -n "$HOST_ARG" ]; then
-    LIVE_HOST=$("$TSBIN" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.DNSName')
-    LIVE_HOST=$(printf '%s' "$LIVE_HOST" | sed 's/\..*//; s/\.$//')
+    i=0
+    LIVE_HOST=""
+    while [ "$i" -lt 8 ]; do
+        LIVE_HOST=$(machine_name)
+        case "$LIVE_HOST" in
+            "$ALIAS"|"$ALIAS"-*) break ;;
+        esac
+        sleep 1
+        i=$((i + 1))
+    done
     case "$LIVE_HOST" in
-        "$ALIAS"|"$ALIAS"-*) ALIAS="$LIVE_HOST" ;;
+        "$ALIAS"|"$ALIAS"-*) ALIAS="$LIVE_HOST"; CONFIRMED=1 ;;
     esac
 elif [ -n "$DNS" ]; then
     ALIAS="$DNS"
+    CONFIRMED=1
 fi
-uci -q set tailscale.flags.alias="$ALIAS"
-uci -q set tailscale.flags.subnet="$ROUTES"
-uci -q set tailscale.flags.reset="0"
-uci -q commit tailscale
+
+if [ "$CONFIRMED" = "1" ] && [ -n "$ALIAS" ]; then
+    current_saved=""
+    if [ -f "$NAME_FILE" ]; then
+        current_saved=$(sed -n '1s/[[:space:]]*$//p' "$NAME_FILE")
+    fi
+    if [ "$current_saved" != "$ALIAS" ]; then
+        printf '%s\n' "$ALIAS" > "$NAME_FILE"
+    fi
+fi
+
+# commitapply runs this script again after a commit. Skip the commit when
+# nothing changed so a refresh cannot loop, and do not restart tailscaled.
+CHANGED=0
+if [ "$ALIAS" != "$ORIG_ALIAS" ]; then
+    uci -q set tailscale.flags.alias="$ALIAS"
+    CHANGED=1
+fi
+if [ "$ROUTES" != "$ORIG_SUBNET" ]; then
+    uci -q set tailscale.flags.subnet="$ROUTES"
+    CHANGED=1
+fi
+if [ "$RESET" = "1" ]; then
+    uci -q set tailscale.flags.reset="0"
+    CHANGED=1
+fi
+if [ "$CHANGED" = "1" ]; then
+    uci -q commit tailscale
+fi
 exit $RC
 FLG
   cat <<"SRV" > /etc/init.d/tailscale
