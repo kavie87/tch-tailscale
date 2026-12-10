@@ -249,29 +249,116 @@ else
   end
 end
 
-local function cidr_list(raw)
+-- AdvertiseRoutes is the configured list. Approval in the admin console
+-- does not change the count. 0.0.0.0/0 and ::/0 are the exit node.
+local function untaint(value)
+  if value == nil then
+    return nil
+  end
+  if type(value) == "string" then
+    return value
+  end
+  if type(value) == "table" then
+    local parts = {}
+    for i = 1, #value do
+      local piece = untaint(value[i])
+      if piece and piece ~= "" then
+        parts[#parts + 1] = piece
+      end
+    end
+    return table.concat(parts, ",")
+  end
+  local ok, clean = pcall(string.untaint, value)
+  if ok and type(clean) == "string" then
+    return clean
+  end
+  return nil
+end
+
+local function is_subnet_route(cidr)
+  if type(cidr) ~= "string" or cidr == "" or cidr == "0.0.0.0/0" or cidr == "::/0" then
+    return false
+  end
+  local addr, bits = cidr:match("^([^/%s]+)/(%d+)$")
+  bits = tonumber(bits)
+  if not addr or not bits then
+    return false
+  end
+  if addr:find(":", 1, true) then
+    return bits <= 128
+  end
+  local a, b, c, d = addr:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+  return a ~= nil and a <= 255 and b <= 255 and c <= 255 and d <= 255 and bits <= 32
+end
+
+local function routes_from_text(raw)
+  local text = untaint(raw)
+  if text == nil then
+    return nil
+  end
   local list, seen = {}, {}
-  for cidr in tostring(raw):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
-    if cidr ~= "0.0.0.0/0" and not seen[cidr] then
+  local function add(cidr)
+    if is_subnet_route(cidr) and not seen[cidr] then
       seen[cidr] = true
       list[#list + 1] = cidr
     end
   end
-  return list, seen
-end
-local advertised = cidr_list(ts_pref("@.AdvertiseRoutes[*]"))
-local _, approved_set = cidr_list(ts_status("@.Self.PrimaryRoutes[*]"))
-local subnet_state = "None"
-if #advertised > 0 then
-  subnet_state = "Approved"
-  for _, cidr in ipairs(advertised) do
-    if not approved_set[cidr] then
-      subnet_state = "Pending"
-      break
+  local quoted = false
+  for cidr in text:gmatch('"([^"]*)"') do
+    quoted = true
+    add(cidr)
+  end
+  if not quoted then
+    for cidr in text:gmatch("[^,%s]+") do
+      add(cidr)
     end
   end
-  content.subnet = table.concat(advertised, ",")
+  return list
 end
+
+-- nil means the preferences could not be read. An empty list means Tailscale
+-- is up and no subnet routes are advertised.
+local function advertised_from_prefs()
+  local cmd = io.popen(TS .. " debug prefs 2>/dev/null")
+  if not cmd then
+    return nil
+  end
+  local blob = cmd:read("*a") or ""
+  cmd:close()
+  if not blob:find("{", 1, true) or not blob:find("}", 1, true) then
+    return nil
+  end
+  local arr = blob:match('"AdvertiseRoutes"%s*:%s*(%b[])')
+  if arr then
+    return routes_from_text(arr) or {}
+  end
+  if blob:match('"AdvertiseRoutes"%s*:%s*null') then
+    return {}
+  end
+  if blob:match('"AdvertiseRoutes"') then
+    return nil
+  end
+  if blob:match('"WantRunning"') or blob:match('"Hostname"') then
+    return {}
+  end
+  return nil
+end
+
+local function subnet_label(routes, stored)
+  if routes then
+    if #routes == 0 then
+      return "None"
+    end
+    return tostring(#routes)
+  end
+  if stored and #stored > 0 then
+    return tostring(#stored)
+  end
+  return ""
+end
+
+local subnet_state = subnet_label(advertised_from_prefs(), routes_from_text(content.subnet))
 
 local TSstate = content.tailscaleEnabled or "0"
 local TSup = content.TSup or "0"
@@ -403,17 +490,32 @@ local function validateAlias(value)
   return true
 end
 
+local function is_subnet_route(cidr)
+  if type(cidr) ~= "string" or cidr == "" or cidr == "0.0.0.0/0" or cidr == "::/0" then
+    return false
+  end
+  local addr, bits = cidr:match("^([^/%s]+)/(%d+)$")
+  bits = tonumber(bits)
+  if not addr or not bits then
+    return false
+  end
+  if addr:find(":", 1, true) then
+    return bits <= 128
+  end
+  local a, b, c, d = addr:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+  a, b, c, d = tonumber(a), tonumber(b), tonumber(c), tonumber(d)
+  return a ~= nil and a <= 255 and b <= 255 and c <= 255 and d <= 255 and bits <= 32
+end
+
 local function validateSubnetList(value)
   local text = postedString(value)
-  if text == "" then
-    return nil, T"Enter one or more IPv4 subnets, separated by commas"
+  if text:match("^[%s,]*$") then
+    return true
   end
   local count = 0
-  for cidr in text:gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
-    local a, b, c, d, bits = cidr:match("^([0-9]+)%.([0-9]+)%.([0-9]+)%.([0-9]+)/([0-9]+)$")
-    a, b, c, d, bits = tonumber(a), tonumber(b), tonumber(c), tonumber(d), tonumber(bits)
-    if not a or a > 255 or b > 255 or c > 255 or d > 255 or not bits or bits > 32 then
-      return nil, T"Invalid subnet"
+  for cidr in text:gmatch("[^,%s]+") do
+    if not is_subnet_route(cidr) then
+      return nil, T"Enter subnets like 192.168.100.0/24,192.168.253.0/30"
     end
     count = count + 1
   end
@@ -545,20 +647,57 @@ if not validation_failed then
       qry_data["alias"] = live_host
     end
   end
-  local live_routes = {}
-  local seen_route = {}
-  local function add_routes(raw)
-    for cidr in tostring(raw):gmatch("[0-9]+%.[0-9]+%.[0-9]+%.[0-9]+/[0-9]+") do
-      if cidr ~= "0.0.0.0/0" and not seen_route[cidr] then
-        seen_route[cidr] = true
-        live_routes[#live_routes + 1] = cidr
+  local function routes_from_text(raw)
+    if type(raw) ~= "string" then
+      return nil
+    end
+    local list, seen = {}, {}
+    local function add(cidr)
+      if is_subnet_route(cidr) and not seen[cidr] then
+        seen[cidr] = true
+        list[#list + 1] = cidr
       end
     end
+    local quoted = false
+    for cidr in raw:gmatch('"([^"]*)"') do
+      quoted = true
+      add(cidr)
+    end
+    if not quoted then
+      for cidr in raw:gmatch("[^,%s]+") do
+        add(cidr)
+      end
+    end
+    return list
   end
-  add_routes(ts_pref("@.AdvertiseRoutes[*]"))
-  add_routes(ts_status("@.Self.PrimaryRoutes[*]"))
-  if #live_routes > 0 then
-    qry_data["subnet"] = table.concat(live_routes, ",")
+  local function advertised_from_prefs()
+    local cmd = io.popen(TS .. " debug prefs 2>/dev/null")
+    if not cmd then
+      return nil
+    end
+    local blob = cmd:read("*a") or ""
+    cmd:close()
+    if not blob:find("{", 1, true) or not blob:find("}", 1, true) then
+      return nil
+    end
+    local arr = blob:match('"AdvertiseRoutes"%s*:%s*(%b[])')
+    if arr then
+      return routes_from_text(arr) or {}
+    end
+    if blob:match('"AdvertiseRoutes"%s*:%s*null') then
+      return {}
+    end
+    if blob:match('"AdvertiseRoutes"') then
+      return nil
+    end
+    if blob:match('"WantRunning"') or blob:match('"Hostname"') then
+      return {}
+    end
+    return nil
+  end
+  local advertised = advertised_from_prefs()
+  if advertised then
+    qry_data["subnet"] = table.concat(advertised, ",")
   end
 end
 
@@ -613,10 +752,10 @@ if ! printf '%s' "$ALIAS" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; the
     fi
 fi
 
-# Keep every subnet already advertised as well as the ones in the form.
-# A save that only displayed the first route must not drop the rest.
-LIVE_ROUTES=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.AdvertiseRoutes[*]')
-ROUTES=$(printf '%s\n' "$SUBNET" "$LIVE_ROUTES" | tr ',' '\n' | tr ' ' '\n' | awk '
+# Advertise the subnets submitted by the modal. Do not merge them back with
+# the previous list, or a route the user removed would be advertised again.
+# Exit-node routes stay under the exit-node switch.
+ROUTES=$(printf '%s' "$SUBNET" | tr ',' '\n' | tr ' ' '\n' | awk '
   $0 != "" && $0 != "0.0.0.0/0" && $0 != "::/0" && !seen[$0] {
     seen[$0] = 1
     if (out != "") out = out ","
