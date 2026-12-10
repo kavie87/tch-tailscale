@@ -124,7 +124,7 @@ If that download fails, Tailscale is still installed. Run `./tailscale-setup -y`
 
 The extra script is not run by itself. Without `tch-gui-unhide` on the gateway, the installer leaves the card out and says so.
 
-The Tailscale information rows use the same measurements as the Mobile card on this firmware: 14px type, an 18px left margin (in line with the text after the status icon), and a 20px line height. The values stay bold. A long device alias wraps inside the card, clear of the background icon.
+The Tailscale information rows use the measurements taken from the rendered Mobile card: Helvetica at 14px, labels at weight 500, values in bold, an 18px left margin, and a 17px row height so the four rows take the same vertical space as Network, Status, Radio Type and Quality.
 
 ## Connectivity after a GUI update
 
