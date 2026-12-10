@@ -899,7 +899,11 @@ tailscale_self_online() {
     _ts=tailscale
   fi
   if [ -x /usr/bin/jsonfilter ]; then
-    _online=$("$_ts" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.Online' | tr -d '[:space:]')
+    # jsonfilter prints a boolean as true or false, the same way it prints
+    # WantRunning and RunSSH. Drop only whitespace and quotes. A character
+    # class would also delete the letter e on a BusyBox tr that treats
+    # [:space:] as ordinary characters, and "true" would never match.
+    _online=$("$_ts" status --json 2>/dev/null | /usr/bin/jsonfilter -e '@.Self.Online' | tr -d ' \t\r\n"')
   else
     _online=$("$_ts" status --json 2>/dev/null | awk '
       function count_char(s, ch,    i, n, c) {
@@ -928,8 +932,9 @@ tailscale_self_online() {
   [ "$_online" = "true" ]
 }
 
-# tch-gui-unhide can drop the modem's upstream DNS for a short time. Wait for
-# the system resolver, then for Tailscale, without restarting either one.
+# tch-gui-unhide can drop the modem's upstream DNS for a short time. DNS and
+# Tailscale each get 120 seconds. A slow resolver must not use up the time
+# Tailscale needs to report Self.Online.
 wait_for_post_gui_connectivity() {
   _limit=120
   _step=5
@@ -953,7 +958,8 @@ wait_for_post_gui_connectivity() {
     sleep "$_step"
     _waited=$((_waited + _step))
   done
-  echo -e "${NC}[$SCRIPT] Checking Tailscale (tailscale status --json, Self.Online)...${NC}"
+  _waited=0
+  echo -e "${NC}[$SCRIPT] Checking Tailscale (tailscale status --json, Self.Online) for up to ${_limit} seconds...${NC}"
   while [ "$_waited" -le "$_limit" ]; do
     if tailscale_self_online; then
       if [ "$_waited" -eq 0 ]; then
@@ -970,7 +976,7 @@ wait_for_post_gui_connectivity() {
     sleep "$_step"
     _waited=$((_waited + _step))
   done
-  echo -e "${ORANGE}[$SCRIPT] WARNING: System DNS recovered, but Tailscale is not online within ${_limit} seconds.${NC}"
+  echo -e "${ORANGE}[$SCRIPT] WARNING: System DNS recovered, but Tailscale is not online within ${_limit} seconds of its own.${NC}"
   echo -e "${ORANGE}[$SCRIPT] Tailscale was not restarted. Its DNS preference, name and routes were left as they were.${NC}"
   return 1
 }

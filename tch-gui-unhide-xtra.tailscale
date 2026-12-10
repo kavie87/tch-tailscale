@@ -104,38 +104,36 @@ fi
 --pretranslated: do not change this file
  ngx.print('<style>\
 #tailscaletab .content{height:auto !important;overflow:visible !important;}\
-#tailscaletab p.subinfos{margin:2px 0 0 0;padding:0;}\
-#tailscaletab p.subinfos>div{\
+#tailscaletab .subinfos{\
+	font-size:14px;\
+	font-weight:300;\
+	margin-top:1px;\
+	margin-bottom:0;\
+	margin-left:18px;\
+	line-height:17px;\
+}\
+#tailscaletab .subinfos>div{\
 	float:none !important;\
-	clear:both !important;\
-	display:block !important;\
+	clear:both;\
 	width:auto !important;\
 	height:auto !important;\
-	min-height:17px;\
-	line-height:17px;\
-	margin:0;\
+	line-height:20px;\
 	padding:0 28px 0 0;\
 	white-space:normal;\
 	word-wrap:break-word;\
 	overflow-wrap:break-word;\
 }\
-#tailscaletab .card-label{\
+#tailscaletab .content .card-label{\
 	float:none;\
 	display:inline;\
 	height:auto;\
 	margin:0;\
 	padding:0 5px 0 0;\
-	font-weight:500;\
-	font-size:16px;\
-	line-height:17px;\
-	cursor:default;\
+	font-size:14px;\
+	font-weight:300;\
+	line-height:20px;\
 }\
-#tailscaletab .controls{\
-	display:inline;\
-	margin:0;\
-	font-size:16px;\
-	line-height:17px;\
-}\
+#tailscaletab .controls{display:inline;margin:0;font-size:14px;line-height:20px;}\
 #tailscaletab .controls strong{font-weight:700;font-size:inherit;}\
 </style>\
 ');
@@ -417,11 +415,12 @@ ngx.print('\
 
 if TSstate == "1" then
   ngx.print('\
-			<p class="subinfos"></p>\
-			<div><label class="card-label">'); ngx.print(T"Device Alias:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.alias); ngx.print('</strong></div></div>\
-			<div><label class="card-label">'); ngx.print(T"Subnet Routes:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(subnet_state); ngx.print('</strong></div></div>\
-			<div><label class="card-label">'); ngx.print(T"Exit Node:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.isexit); ngx.print('</strong></div></div>\
-			<div><label class="card-label">'); ngx.print(T"SSH Enabled:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.ssh); ngx.print('</strong></div></div>\
+			<div class="subinfos">\
+				<div><label class="card-label">'); ngx.print(T"Device Alias:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.alias); ngx.print('</strong></div></div>\
+				<div><label class="card-label">'); ngx.print(T"Subnet Routes:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(subnet_state); ngx.print('</strong></div></div>\
+				<div><label class="card-label">'); ngx.print(T"Exit Node:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.isexit); ngx.print('</strong></div></div>\
+				<div><label class="card-label">'); ngx.print(T"SSH Enabled:"); ngx.print('</label><div class="controls"><strong>'); ngx.print(content.ssh); ngx.print('</strong></div></div>\
+			</div>\
 ')
 end
 
@@ -432,13 +431,7 @@ ngx.print('\
 <script>\
 var tsAlias = '); ngx.print(string.format("%q", content.alias or "")); ngx.print(';\
 if(tsAlias){$("#Tailscale_tab").text("Tailscale ").append("<span style=\\"font-size:x-small\\">"+tsAlias+"</span>");}\
-(function(){\
-	var $rows=$("#tailscaletab .content>div").has("label.card-label");\
-	var $info=$("#tailscaletab .content>p.subinfos");\
-	if($rows.length&&$info.length){$rows.appendTo($info);}\
-	var $l=$("#tailscaletab .simple-desc").first();\
-	if($l.length){$l.html($l.html().replace(/(Yes|No)\\s*$/,"<span style=\\"font-weight:700;font-size:inherit\\">$1</span>"));}\
-})();\
+(function(){var $l=$("#tailscaletab .simple-desc").first();if($l.length){$l.html($l.html().replace(/(Yes|No)\\s*$/,"<span style=\\"font-weight:700;font-size:inherit\\">$1</span>"));}})();\
 </script>\
 ');
 CRD

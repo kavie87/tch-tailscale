@@ -124,13 +124,17 @@ If that download fails, Tailscale is still installed. Run `./tailscale-setup -y`
 
 The extra script is not run by itself. Without `tch-gui-unhide` on the gateway, the installer leaves the card out and says so.
 
+The Tailscale information rows use the same measurements as the Mobile card on this firmware: 14px type, an 18px left margin (in line with the text after the status icon), and a 20px line height. The values stay bold. A long device alias wraps inside the card, clear of the background icon.
+
 ## Connectivity after a GUI update
 
 Installing or refreshing the card runs `tch-gui-unhide`. On a DJA0231 with firmware 20.3.c.0501 that update dropped the modem's automatically allocated upstream DNS for about 38 seconds. DNS then recovered on its own, and Tailscale came back online without a restart.
 
 After that GUI step, on a new install and on an existing `./tailscale-setup -y` or `./tailscale-setup -yg` run, the script checks the modem's system resolver. It looks up a name with `nslookup` and does not pass a DNS server. It retries every 5 seconds for up to 120 seconds. It does not edit `/etc/resolv.conf`, the generated upstream DNS files, or the Tailscale DNS preference, and it does not restart the mobile connection, DNSMasq, or Tailscale.
 
-When a lookup succeeds, it reads `tailscale status --json` and waits until `Self.Online` is true, or until the 120 seconds are used up. The card-installed message only means the GUI update finished. If DNS or Tailscale is still down when the wait ends, the script prints a warning and exits with an error so the run is not reported as fully operational. The node name, advertised routes, and other Tailscale settings are left as they were.
+DNS and Tailscale have separate 120-second windows. On a later run DNS recovered at 45 seconds while Tailscale was still coming back; a single shared clock then expired before `Self.Online` was true. A manual check afterwards showed `BackendState` Running, `Self.Online` true, and an empty `Health` list.
+
+When a lookup succeeds, the script reads `tailscale status --json` and waits up to its own 120 seconds for `Self.Online`. The modem's `jsonfilter` is asked for `@.Self.Online`, the same kind of path already used for `Self.DNSName`, `WantRunning`, and `RunSSH`. It prints a boolean as `true` or `false`. The check accepts that word with surrounding spaces or quotes, and it does not treat another node's `Online` as this node. The card-installed message only means the GUI update finished. If DNS or Tailscale is still down when its own wait ends, the script prints a warning and exits with an error so the run is not reported as fully operational. The node name, advertised routes, and other Tailscale settings are left as they were.
 
 ## Requirements
 
