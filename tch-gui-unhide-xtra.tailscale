@@ -630,9 +630,17 @@ fi
 
 # Reset is the one-shot switch. A normal save must not pass --reset: that logs
 # the node out and waits for a browser login, so the GUI change never applies.
+# --reset also returns any flag it is not given to Tailscale's default
+# (accept DNS, do not accept other nodes' routes). Pass the current values.
+CORP_DNS=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.CorpDNS')
+ROUTE_ALL=$("$TSBIN" debug prefs 2>/dev/null | /usr/bin/jsonfilter -e '@.RouteAll')
+DNS_ARG="--accept-dns=false"
+ACCEPT_ROUTES_ARG="--accept-routes=true"
+[ "$CORP_DNS" = "true" ] && DNS_ARG="--accept-dns=true"
+[ "$ROUTE_ALL" = "false" ] && ACCEPT_ROUTES_ARG="--accept-routes=false"
 if [ "$RESET" = "1" ]; then
-    logger -t tailscale-flags "tailscale up --reset $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG"
-    OUT=$("$TSBIN" up --reset $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG 2>&1)
+    logger -t tailscale-flags "tailscale up --reset $HOST_ARG --advertise-routes=$ROUTES $EXIT_ARG $SSH_ARG $DNS_ARG $ACCEPT_ROUTES_ARG"
+    OUT=$("$TSBIN" up --reset $HOST_ARG --advertise-routes="$ROUTES" $EXIT_ARG $SSH_ARG $DNS_ARG $ACCEPT_ROUTES_ARG 2>&1)
     RC=$?
 else
     # SSH is its own change so a route update cannot block it.

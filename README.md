@@ -15,7 +15,16 @@ chmod +x tailscale-setup
 
 ### Default (LAN GUI only)
 
-Tailscale comes up as a subnet router and exit node. The web GUI stays on `http://192.168.0.1` and is **not** reachable at the Tailscale `100.x` address.
+A new install:
+
+- advertises this modem's LAN subnet, detected from the live routing table
+- advertises an exit node
+- accepts subnet routes advertised by other nodes (`--accept-routes=true`)
+- leaves DNS on the modem's existing servers (`--accept-dns=false`)
+
+Those servers are whatever the modem already uses: the ISP's, DHCP, or an address configured on the modem. The installer does not write DNS addresses into the modem configuration.
+
+The web GUI stays on `http://192.168.0.1` and is **not** reachable at the Tailscale `100.x` address.
 
 ```sh
 ./tailscale-setup
@@ -28,6 +37,42 @@ Unattended:
 ```
 
 The first install also schedules a Tailscale upgrade for Saturday morning. `-c` turns that schedule off or on.
+
+### Tailscale-managed DNS
+
+`-D` is the only switch that turns Tailscale DNS on (`--accept-dns=true`). `-d` is still rollback, and is a different option.
+
+Unattended, with remote GUI access and Tailscale DNS:
+
+```sh
+./tailscale-setup -ygD
+```
+
+On a modem that already has Tailscale, `-D` only changes the DNS preference. It does not reinstall Tailscale or log the node out:
+
+```sh
+./tailscale-setup -D
+```
+
+Turn Tailscale DNS back off and use the modem's servers again:
+
+```sh
+tailscale set --accept-dns=false
+```
+
+Turn it on without the installer:
+
+```sh
+tailscale set --accept-dns=true
+```
+
+The choice is stored in the Tailscale state file, so it survives a reboot and a binary upgrade (`-i` or `-d`). An upgrade does not change DNS or route preferences.
+
+A modem that already has Tailscale also keeps its current route preference. On that modem, accept other nodes' routes with:
+
+```sh
+tailscale set --accept-routes=true
+```
 
 ### GUI over Tailscale
 
@@ -60,21 +105,22 @@ Safe to run again.
 | `-a alias` | Tailscale machine name (default: gateway hostname) |
 | `-c` | Toggle the weekly auto-update cron job |
 | `-d` | Roll back one Tailscale version |
+| `-D` | Enable Tailscale-managed DNS. Off on a new install unless this is set |
 | `-i` | Upgrade Tailscale |
 | `-r` | Remove Tailscale, keep node identity |
 | `-u` | Remove Tailscale completely |
 | `-U` | Replace this script from GitHub |
 | `-y` | Answer yes to the confirm prompt |
 
-`-y`, `-a` and `-g` can be combined. Example: `./tailscale-setup -yg -a dja0231-main`.
+`-y`, `-a`, `-g` and `-D` can be combined. Example: `./tailscale-setup -yg -a dja0231-main`.
 
-After install, approve the device (and advertised subnet routes) in the [Tailscale admin console](https://login.tailscale.com/admin/machines).
+After install, approve the device (and advertised subnet routes) in the [Tailscale admin console](https://login.tailscale.com/admin/machines). Routes advertised by other nodes are accepted automatically on a new install.
 
 ## Gateway web UI card
 
-`./tailscale-setup` adds the Tailscale home-page card when [tch-gui-unhide](https://github.com/seud0nym/tch-gui-unhide) is already on the gateway. It downloads `tch-gui-unhide-xtra.tailscale` into that script's directory and runs `./tch-gui-unhide -y`. That reapplies the GUI unlock, which is what registers the card.
+`./tailscale-setup` adds the Tailscale home-page card when [tch-gui-unhide](https://github.com/seud0nym/tch-gui-unhide) is already on the gateway. It downloads `tch-gui-unhide-xtra.tailscale` before Tailscale is allowed to change DNS, then runs `./tch-gui-unhide -y`. That reapplies the GUI unlock, which is what registers the card.
 
-If Tailscale is already installed, run `./tailscale-setup -y` again. It will not reinstall the VPN. It will add the card.
+If that download fails, Tailscale is still installed. Run `./tailscale-setup -y` again to retry the card. That does not reinstall Tailscale or log the node out. If the system resolver cannot look up GitHub, the retry asks the modem's existing upstream DNS servers for that one download and does not change the modem's DNS settings.
 
 The extra script is not run by itself. Without `tch-gui-unhide` on the gateway, the installer leaves the card out and says so.
 

@@ -16,6 +16,10 @@ binaries from here: $(echo -e "\033[1;34m\033[4mhttps://pkgs.tailscale.com/stabl
 The web GUI stays LAN-only unless you pass -g.
 If tch-gui-unhide is already on the gateway, the Tailscale card is added too.
 
+A new install uses the modem's existing DNS servers. Pass -D to use
+Tailscale-managed DNS instead. Other nodes' subnet routes are accepted.
+The modem's own LAN subnet is still detected and advertised.
+
 Usage: tailscale-setup [options]
 
 options:
@@ -26,6 +30,12 @@ options:
               the next version if it is installed
 
  -d           Regress to the Previous version of Tailscale if it is installed
+
+ -D           Use Tailscale-managed DNS (--accept-dns=true).
+              Without -D, a new install keeps the modem's DNS (--accept-dns=false).
+              On an existing install, -D only changes that preference.
+              It does not reinstall Tailscale or log the node out.
+              Turn it off later with: tailscale set --accept-dns=false
 
  -g           Also allow the web GUI at the Tailscale IP (http://100.x/).
               Fresh install: install Tailscale and enable GUI access.
@@ -43,8 +53,9 @@ options:
 
  -U           Download the latest version of $SCRIPT from GitHub
  
-NOTE: -y, -a and -g may be combined (example: $SCRIPT -yg).
+NOTE: -y, -a, -g and -D may be combined (example: $SCRIPT -yg or $SCRIPT -ygD).
       -c, -d, -i, -r, -u and -U are standalone; the first of those wins.
+      -d is rollback. -D is Tailscale DNS. They are different options.
 
 
 EOH
@@ -70,6 +81,7 @@ NC='\033[0m' # No Color
 ALIAS="$HOSTNAME"
 BYPASS="N"
 GUI="N"
+ACCEPT_DNS="N"
 REGRESS="N"
 REMOVE="N"
 UNINSTALL=N
@@ -282,14 +294,24 @@ EOF
   FLAGS=$FLAGS" --reset"
   FLAGS=$FLAGS" --hostname $ALIAS"
 
-# Extra flags you might want to pass to tailscale
+# Extra flags you might want to pass to tailscale.
+# --reset clears prefs, and Tailscale's default is to take over DNS, so the
+# DNS choice has to be passed explicitly. Do not write DNS server addresses
+# into the modem configuration.
   FLAGS=$FLAGS" --advertise-routes=$SUBNET"
   FLAGS=$FLAGS" --advertise-exit-node"
+  FLAGS=$FLAGS" --accept-routes=true"
+  if [ "$ACCEPT_DNS" = "Y" ]; then
+    FLAGS=$FLAGS" --accept-dns=true"
+    echo -e "${NC}[$SCRIPT] Tailscale-managed DNS will be enabled.${NC}"
+  else
+    FLAGS=$FLAGS" --accept-dns=false"
+    echo -e "${NC}[$SCRIPT] Using the modem's existing DNS servers.${NC}"
+  fi
 
-# Unused flags
-#  FLAGS=\$FLAGS" --netfilter-mode=off"
-#  FLAGS=\$FLAGS" --accept-routes"
-#  FLAGS=\$FLAGS"login --authkey=tskey-auth-..."
+# Download the card while the modem's own DNS still answers. Doing this after
+# --accept-dns=true can fail with "Could not resolve host".
+  prefetch_gui_card
 
 # Setup firewall zones and rules and then restart firewall at the end
   echo -e "${NC}[$SCRIPT] Setting up Firewall rules for Tailscale${NC}"
@@ -363,7 +385,7 @@ EOF
   /usr/sbin/tailscale $FLAGS
 
   install_gui_card
-  exit
+  exit $?
 }
 
 regress() {
@@ -705,25 +727,150 @@ enable_gui_over_tailscale() {
   return 0
 }
 
+# Upstream DNS already configured on the modem (WAN, DHCP, or a manual UCI
+# list). Skips localhost and Tailscale's resolver. Does not change those
+# settings and does not invent a DNS address.
+modem_dns_servers() {
+  _md_seen=" "
+  _md_emit() {
+    _md_ip=$1
+    case "$_md_ip" in
+      ""|127.0.0.1|0.0.0.0|::1|100.100.100.100) return ;;
+    esac
+    case "$_md_ip" in
+      *[!.0-9]*) return ;;
+    esac
+    case "$_md_seen" in
+      *" $_md_ip "*) return ;;
+    esac
+    _md_seen="$_md_seen$_md_ip "
+    echo "$_md_ip"
+  }
+  _md_blob=$(uci -q show network 2>/dev/null; uci -q show dhcp 2>/dev/null)
+  _md_blob=$(printf '%s\n' "$_md_blob" | sed -n 's/.*\.dns=//p; s/.*\.server=//p' | tr "'" ' ' | tr ' ' '\n')
+  for _md_f in /tmp/resolv.conf.auto /tmp/resolv.conf.d/resolv.conf.auto /var/resolv.conf.auto; do
+    if [ -f "$_md_f" ]; then
+      _md_blob="$_md_blob
+$(sed -n 's/^nameserver[ 	]*//p' "$_md_f")"
+    fi
+  done
+  for _md_ip in $_md_blob; do
+    _md_emit "$_md_ip"
+  done
+}
+
+resolve_host() {
+  _rh_host=$1
+  _rh_dns=$2
+  command -v nslookup >/dev/null 2>&1 || return 1
+  nslookup "$_rh_host" "$_rh_dns" 2>/dev/null | awk -v dns="$_rh_dns" '
+    {
+      for (i = 1; i <= NF; i++) {
+        ip = $i
+        sub(/:.*/, "", ip)
+        if (ip ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ip != dns && ip != "127.0.0.1" && ip != "0.0.0.0") {
+          print ip
+          exit
+        }
+      }
+    }
+  '
+}
+
+# Download url to dest. The system resolver is tried first. If the name does
+# not resolve, the modem's own upstream DNS servers are queried for this one
+# request. A failed download leaves any previous dest file in place.
+fetch_url() {
+  _url=$1
+  _dest=$2
+  _tmp="${_dest}.part"
+  _host=$(printf '%s' "$_url" | sed -n 's#^[Hh][Tt][Tt][Pp][Ss]*://\([^/:]*\).*#\1#p')
+  rm -f "$_tmp"
+  if curl -kLf --max-time 60 -o "$_tmp" "$_url" && [ -s "$_tmp" ]; then
+    mv -f "$_tmp" "$_dest"
+    return 0
+  fi
+  rm -f "$_tmp"
+  [ -n "$_host" ] || return 1
+  for _dns in $(modem_dns_servers); do
+    _ip=$(resolve_host "$_host" "$_dns")
+    if [ -n "$_ip" ] && curl -kLf --max-time 60 --resolve "${_host}:443:${_ip}" -o "$_tmp" "$_url" && [ -s "$_tmp" ]; then
+      mv -f "$_tmp" "$_dest"
+      return 0
+    fi
+    rm -f "$_tmp"
+    if curl --help 2>/dev/null | grep -q dns-servers; then
+      if curl -kLf --max-time 60 --dns-servers "$_dns" -o "$_tmp" "$_url" && [ -s "$_tmp" ]; then
+        mv -f "$_tmp" "$_dest"
+        return 0
+      fi
+      rm -f "$_tmp"
+    fi
+  done
+  return 1
+}
+
+find_unhide() {
+  UNHIDE=""
+  for candidate in /root/tch-gui-unhide /tmp/tch-gui-unhide ./tch-gui-unhide; do
+    if [ -f "$candidate" ]; then
+      UNHIDE="$candidate"
+      return 0
+    fi
+  done
+  UNHIDE=$(find /root /tmp /overlay -maxdepth 3 -type f -name tch-gui-unhide 2>/dev/null | head -n1)
+  [ -n "$UNHIDE" ] && [ -f "$UNHIDE" ]
+}
+
+gui_extra_ok() {
+  [ -s "$1" ] || return 1
+  grep -q "Adding Tailscale support" "$1"
+}
+
+tailscale_installed() {
+  [ -x /usr/sbin/tailscale ] || return 1
+  /usr/sbin/tailscale --version >/dev/null 2>&1
+}
+
+enable_tailscale_dns() {
+  echo -e "${NC}[$SCRIPT] Enabling Tailscale-managed DNS...${NC}"
+  if /usr/sbin/tailscale set --accept-dns=true; then
+    echo -e "${GREEN}[$SCRIPT] Tailscale-managed DNS is on. This is stored with the node and kept across reboots and upgrades.${NC}"
+    echo -e "${NC}[$SCRIPT] Turn it off later with: tailscale set --accept-dns=false${NC}"
+    return 0
+  fi
+  echo -e "${RED}[$SCRIPT] ERROR! Could not enable Tailscale-managed DNS.${NC}"
+  return 1
+}
+
+prefetch_gui_card() {
+  find_unhide || return 0
+  if [ ! -e /root/tailscale/tailscale ] && [ ! -e /usr/sbin/tailscale ]; then
+    return 0
+  fi
+  XTRA_NAME="tch-gui-unhide-xtra.tailscale"
+  XTRA_URL="https://raw.githubusercontent.com/kavie87/tch-tailscale/main/$XTRA_NAME"
+  DIR=$(dirname "$UNHIDE")
+  echo -e "${NC}[$SCRIPT] Downloading the Tailscale card before Tailscale DNS is changed...${NC}"
+  if fetch_url "$XTRA_URL" "$DIR/$XTRA_NAME" && gui_extra_ok "$DIR/$XTRA_NAME"; then
+    chmod +x "$DIR/$XTRA_NAME"
+    echo -e "${GREEN}[$SCRIPT] Tailscale card file is ready.${NC}"
+    return 0
+  fi
+  rm -f "$DIR/$XTRA_NAME.part"
+  echo -e "${ORANGE}[$SCRIPT] The card download failed. Tailscale will still be installed.${NC}"
+  echo -e "${ORANGE}[$SCRIPT] Run ./$SCRIPT -y later to retry the card. That does not reinstall or log out.${NC}"
+  return 0
+}
+
 # The home-page card is tch-gui-unhide-xtra.tailscale. It must sit beside
 # tch-gui-unhide and is applied by running that tool, not by executing the extra.
 install_gui_card() {
   XTRA_NAME="tch-gui-unhide-xtra.tailscale"
   XTRA_URL="https://raw.githubusercontent.com/kavie87/tch-tailscale/main/$XTRA_NAME"
-  UNHIDE=""
-
-  for candidate in /root/tch-gui-unhide /tmp/tch-gui-unhide ./tch-gui-unhide; do
-    if [ -f "$candidate" ]; then
-      UNHIDE="$candidate"
-      break
-    fi
-  done
-  if [ -z "$UNHIDE" ]; then
-    UNHIDE=$(find /root /tmp /overlay -maxdepth 3 -type f -name tch-gui-unhide 2>/dev/null | head -n1)
-  fi
-  if [ -z "$UNHIDE" ] || [ ! -f "$UNHIDE" ]; then
+  if ! find_unhide; then
     echo -e "${ORANGE}[$SCRIPT] tch-gui-unhide was not found, so the Tailscale card was not added.${NC}"
-    echo -e "${ORANGE}[$SCRIPT] Install tch-gui-unhide, then run $SCRIPT again.${NC}"
+    echo -e "${ORANGE}[$SCRIPT] Install tch-gui-unhide, then run $SCRIPT -y again.${NC}"
     return 0
   fi
   if [ ! -e /root/tailscale/tailscale ]; then
@@ -733,9 +880,15 @@ install_gui_card() {
 
   DIR=$(dirname "$UNHIDE")
   echo -e "${NC}[$SCRIPT] Adding the Tailscale card (this re-runs tch-gui-unhide)...${NC}"
-  if ! curl -kL --max-time 60 -o "$DIR/$XTRA_NAME" "$XTRA_URL"; then
-    echo -e "${RED}[$SCRIPT] ERROR! Could not download $XTRA_NAME.${NC}"
-    return 1
+  if ! fetch_url "$XTRA_URL" "$DIR/$XTRA_NAME" || ! gui_extra_ok "$DIR/$XTRA_NAME"; then
+    if gui_extra_ok "$DIR/$XTRA_NAME"; then
+      echo -e "${ORANGE}[$SCRIPT] Could not download a new card file. Using the copy already on the gateway.${NC}"
+    else
+      rm -f "$DIR/$XTRA_NAME.part"
+      echo -e "${RED}[$SCRIPT] ERROR! Could not download $XTRA_NAME.${NC}"
+      echo -e "${ORANGE}[$SCRIPT] Tailscale was not reinstalled. Run ./$SCRIPT -y to retry the card.${NC}"
+      return 1
+    fi
   fi
   chmod +x "$DIR/$XTRA_NAME" "$UNHIDE"
   (
@@ -750,11 +903,12 @@ install_gui_card() {
   return 1
 }
 
-while getopts a:cdiruyUg option ; do
+while getopts a:cdiruyUgD option ; do
     case $option in
         a)  ALIAS="${OPTARG}";;
         c)  crontoggle;;
         d)  REGRESS="Y";regress;;
+        D)  ACCEPT_DNS="Y";;
         g)  GUI="Y";;
         i)  upgrade;;
         r)  REMOVE="N";uninstall;;
@@ -765,19 +919,40 @@ while getopts a:cdiruyUg option ; do
     esac
 done
 
-# No options: default install (LAN GUI only). -g enables Tailscale GUI access.
+# No options: default install (LAN GUI only, modem DNS, accept routes).
+# -g enables Tailscale GUI access. -D enables Tailscale-managed DNS.
 shift $((OPTIND-1))
 
-# -g on an existing install only enables GUI access; do not re-run install.
-if [ "$GUI" = "Y" ]; then
-  CURRENT=""
-  if [ -e /usr/sbin/tailscale ]; then
+# An existing node is not reinstalled and is not logged out.
+# Download or install the card before -D turns Tailscale DNS on.
+if tailscale_installed; then
+  CARD_RC=0
+  DID_EXISTING="N"
+  if [ "$GUI" = "Y" ] || [ "$BYPASS" = "Y" ] || [ "$ACCEPT_DNS" = "Y" ]; then
     CURRENT=$(/usr/sbin/tailscale --version 2>/dev/null | head -n 1)
+    echo -e "${ORANGE}[$SCRIPT] Tailscale is already installed and its version is $CURRENT${NC}"
+    echo -e "${ORANGE}[$SCRIPT] This will not reinstall it or log the node out. Run $SCRIPT -i to upgrade.${NC}"
   fi
-  if [ -n "$CURRENT" ]; then
+  if [ "$GUI" = "Y" ]; then
     enable_gui_over_tailscale
     install_gui_card
-    exit $?
+    CARD_RC=$?
+    DID_EXISTING="Y"
+  elif [ "$BYPASS" = "Y" ]; then
+    install_gui_card
+    CARD_RC=$?
+    DID_EXISTING="Y"
+  fi
+  if [ "$ACCEPT_DNS" = "Y" ]; then
+    enable_tailscale_dns
+    DNS_RC=$?
+    if [ "$CARD_RC" -eq 0 ]; then
+      CARD_RC=$DNS_RC
+    fi
+    DID_EXISTING="Y"
+  fi
+  if [ "$DID_EXISTING" = "Y" ]; then
+    exit "$CARD_RC"
   fi
 fi
 
